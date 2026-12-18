@@ -65,7 +65,7 @@ ImVec4 rgb(int r, int g, int b, int a = 255) {
     return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
 }
 
-// Kirim command (/) atau chat karakter biasa di SA-MP 0.3DL R1
+// Kirim command (/) atau chat karakter biasa di SA-MP 0.3DL R1 (aman, tanpa offset mentah)
 void SendCommand(const std::string& text) {
     if (text.empty()) return;
 
@@ -75,20 +75,9 @@ void SendCommand(const std::string& text) {
     if (text[0] == '/') {
         input->Send(text.c_str());
     } else {
-        // Panggil fungsi SendSay / CNetGame::Say secara langsung lewat samp.dll (0.3DL R1)
-        // Offset 0x5A10 = Say(const char*) pada SA-MP 0.3DL R1
-        DWORD sampBase = reinterpret_cast<DWORD>(GetModuleHandleA("samp.dll"));
-        if (sampBase) {
-            typedef void(__thiscall* Say_t)(const char* text);
-            // Offset CInput::Send / Say fallback via ProcessInput
-            auto fnSay = reinterpret_cast<void(__stdcall*)(const char*)>(sampBase + 0x5A10);
-            if (fnSay) {
-                fnSay(text.c_str());
-                return;
-            }
-        }
-        // Fallback jika gagal
-        input->Send(text.c_str());
+        // Masukkan teks biasa ke editbox chat, lalu kirim lewat ProcessInput()
+        input->m_pEditbox->SetText(text.c_str());
+        input->ProcessInput();
     }
 }
 
