@@ -4,12 +4,7 @@
 #include <vector>
 #include <thread>
 #include <chrono>
-#include <sstream>
 
-// Library eksternal yang perlu kamu masukkan ke project Visual Studio:
-// 1. ImGui (imgui.h, imgui_impl_dx9.h, imgui_impl_win32.h)
-// 2. Kiero (kiero.h) untuk hook DirectX9 EndScene & Reset
-// 3. SAMPAPI (versi 0.3DL-R1) untuk register command & send chat
 #include "imgui/imgui.h"
 #include "imgui/backends/imgui_impl_dx9.h"
 #include "imgui/backends/imgui_impl_win32.h"
@@ -38,19 +33,17 @@ static int ramen = 0, teriyaki = 0, padang = 0, samosa = 0;
 static int matcha = 0, boba = 0, yuzu = 0, dimsum = 0, kakigori = 0;
 static bool isSending = false;
 
-// Helper kirim pesan chat / command SA-MP 0.3DL R1
 void SendSampChat(const std::string& msg) {
     auto chat = sampapi::v03dl::RefChat();
     if (chat) {
         if (!msg.empty() && msg[0] == '/') {
             sampapi::v03dl::RefInputBox()->Send(msg.c_str());
         } else {
-            sampapi::v03dl::RefChat()->AddMessage(0xFFFFFFFF, msg.c_str());
+            chat->AddMessage(0xFFFFFFFF, msg.c_str());
         }
     }
 }
 
-// Auto Bill Generator
 std::string GenerateBillName() {
     std::vector<std::string> res;
     if (ramen > 0)    res.push_back("rmn" + std::to_string(ramen));
@@ -80,7 +73,6 @@ void SendFood(const std::string& id) {
     if (isSending || id.empty()) return;
     isSending = true;
 
-    // Copy nilai saat ini agar aman di background thread
     int qRamen = ramen, qTeriyaki = teriyaki, qPadang = padang, qSamosa = samosa;
     int qMatcha = matcha, qBoba = boba, qYuzu = yuzu, qDimsum = dimsum, qKakigori = kakigori;
 
@@ -115,9 +107,9 @@ void SendRP(const std::string& id) {
     }).detach();
 }
 
-// Command handler /sacredor
 void __cdecl CmdSacredor(const char* params) {
     showMenu = !showMenu;
+    SendSampChat(showMenu ? "[SacredOR] Menu DIBUKA" : "[SacredOR] Menu DITUTUP");
 }
 
 LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -219,15 +211,12 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
 }
 
 DWORD WINAPI MainThread(LPVOID lpReserved) {
-    // Tunggu sampai SA-MP 0.3DL R1 selesai dimuat
     while (sampapi::v03dl::RefInputBox() == nullptr) {
         Sleep(100);
     }
 
-    // Daftarkan command /sacredor
     sampapi::v03dl::RefInputBox()->AddCommand("sacredor", CmdSacredor);
 
-    // Hook DirectX 9 EndScene (index 42) menggunakan Kiero
     if (kiero::init(kiero::RenderType::D3D9) == kiero::Status::Success) {
         kiero::bind(42, (void**)&oEndScene, hkEndScene);
     }
@@ -241,9 +230,4 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         CreateThread(nullptr, 0, MainThread, hModule, 0, nullptr);
     }
     return TRUE;
-}
-
-void __cdecl CmdSacredor(const char* params) {
-    showMenu = !showMenu;
-    SendSampChat(showMenu ? "[SacredOR] Menu DIBUKA" : "[SacredOR] Menu DITUTUP");
 }
