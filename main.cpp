@@ -67,13 +67,8 @@ ImVec4 rgb(int r, int g, int b, int a = 255) {
 
 void SendCommand(const std::string& text) {
     auto input = sampapi::v03dl::RefInputBox();
-    auto chat = sampapi::v03dl::RefChat();
-    if (!text.empty() && text[0] == '/') {
-        if (input) input->Send(text.c_str());
-    } else {
-        if (chat) {
-            if (input) input->Send(text.c_str());
-        }
+    if (input && !text.empty()) {
+        input->Send(text.c_str());
     }
 }
 
@@ -612,7 +607,9 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
             ImGui::SameLine();
             if (ImGui::Button("Bill", ImVec2(170, 35))) {
                 if (!kalkulatorHasil.empty() && kalkulatorHasil != "Error") {
-                    SendCommand("Baik sir/mam, total biaya kendaraan anda menjadi $" + kalkulatorHasil + ".");
+                    std::string pesan = "Baik sir/mam, total biaya kendaraan anda menjadi $" + kalkulatorHasil + ".";
+                    SendCommand(pesan);
+                    AddChatMsg("[Bill Sent] " + pesan, 0xFFFFD700);
                 }
             }
 
