@@ -46,10 +46,10 @@ jobs:
           libs/sampapi_repo/src/sampapi/0.3.DL-1/CInput.cpp ^
           libs/sampapi_repo/src/sampapi/0.3.DL-1/CGame.cpp ^
           d3d9.lib user32.lib gdi32.lib ^
-          /link /OUT:rp-meka.asi
+          /link /OUT:rp_mekanik.asi
 
       - name: Upload ASI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SacredOrderASI
-          path: SacredOrderASI.asi
+          name: rp_mekanik
+          path: rp_mekanik.asi
