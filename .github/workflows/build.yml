@@ -40,6 +40,9 @@ jobs:
           libs/imgui/backends/imgui_impl_dx9.cpp ^
           libs/imgui/backends/imgui_impl_win32.cpp ^
           libs/kiero/kiero.cpp ^
+          libs/sampapi_repo/src/sampapi/sampapi.cpp ^
+          libs/sampapi_repo/src/sampapi/0.3.DL-1/CChat.cpp ^
+          libs/sampapi_repo/src/sampapi/0.3.DL-1/CInput.cpp ^
           d3d9.lib user32.lib gdi32.lib ^
           /link /OUT:SacredOrderASI.asi
 
