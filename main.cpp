@@ -37,18 +37,6 @@ static int ramen = 0, teriyaki = 0, padang = 0, samosa = 0;
 static int matcha = 0, boba = 0, yuzu = 0, dimsum = 0, kakigori = 0;
 static bool isSending = false;
 
-void ToggleCursor(bool show) {
-    auto game = sampapi::v03dl::RefGame();
-    if (game) {
-        if (show) {
-            // Mode 3 = CURSOR_LOCKCAM: kursor SA-MP muncul, kamera tidak mutar, karakter tetap bisa jalan
-            game->SetCursorMode(3, 0);
-        } else {
-            game->SetCursorMode(0, 1);
-        }
-    }
-}
-
 void SendSampChat(const std::string& msg) {
     auto chat = sampapi::v03dl::RefChat();
     if (chat) {
@@ -181,11 +169,19 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
     ImGuiIO& io = ImGui::GetIO();
     io.MouseDrawCursor = false;
 
-    // Panggil SetCursorMode hanya saat status menu berubah agar kursor tidak kedip-kedip
-    if (showMenu != lastShowMenu) {
-        ToggleCursor(showMenu);
-        lastShowMenu = showMenu;
+    auto game = sampapi::v03dl::RefGame();
+    if (showMenu) {
+        // Hanya panggil SetCursorMode jika mode kursor SA-MP bukan 3
+        // Supaya tidak berkedip tapi tetap muncul setelah kotak chat tertutup
+        if (game && game->m_nCursorMode != 3) {
+            game->SetCursorMode(3, 0);
+        }
+    } else if (lastShowMenu && !showMenu) {
+        if (game) {
+            game->SetCursorMode(0, 1);
+        }
     }
+    lastShowMenu = showMenu;
 
     if (showMenu) {
         ImGui_ImplDX9_NewFrame();
