@@ -65,11 +65,39 @@ ImVec4 rgb(int r, int g, int b, int a = 255) {
     return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
 }
 
+// Kirim command (/) atau chat karakter biasa di SA-MP 0.3DL R1
 void SendCommand(const std::string& text) {
+    if (text.empty()) return;
+
     auto input = sampapi::v03dl::RefInputBox();
-    if (input && !text.empty()) {
+    if (!input) return;
+
+    if (text[0] == '/') {
+        input->Send(text.c_str());
+    } else {
+        // Panggil fungsi SendSay / CNetGame::Say secara langsung lewat samp.dll (0.3DL R1)
+        // Offset 0x5A10 = Say(const char*) pada SA-MP 0.3DL R1
+        DWORD sampBase = reinterpret_cast<DWORD>(GetModuleHandleA("samp.dll"));
+        if (sampBase) {
+            typedef void(__thiscall* Say_t)(const char* text);
+            // Offset CInput::Send / Say fallback via ProcessInput
+            auto fnSay = reinterpret_cast<void(__stdcall*)(const char*)>(sampBase + 0x5A10);
+            if (fnSay) {
+                fnSay(text.c_str());
+                return;
+            }
+        }
+        // Fallback jika gagal
         input->Send(text.c_str());
     }
+}
+
+void SendWelcomeMSG() {
+    SendCommand("Selamat datang di Midnight Street Garage! Ada yang bisa kami bantu untuk kendaraan anda?");
+}
+
+void SendThanksMSG() {
+    SendCommand("Terima kasih telah mempercayakan kendaraan anda di Midnight Street Garage. Hati-hati di jalan!");
 }
 
 void AddChatMsg(const std::string& text, DWORD color = 0xFFFFD700) {
@@ -246,6 +274,24 @@ void __cdecl CmdLmeka(const char* params) {
 // WNDPROC HOOK
 // =========================
 LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    // Hotkey F1 dan F2 (jalan kapan saja selama tidak sedang mengetik di chat/input)
+    if (uMsg == WM_KEYDOWN && !(lParam & 0x40000000)) {
+        auto input = sampapi::v03dl::RefInputBox();
+        bool chatOpen = (input && input->m_bEnabled);
+        bool imguiTyping = (init && showGUI && ImGui::GetIO().WantTextInput);
+
+        if (!chatOpen && !imguiTyping) {
+            if (wParam == VK_F1) {
+                SendWelcomeMSG();
+                return TRUE;
+            }
+            if (wParam == VK_F2) {
+                SendThanksMSG();
+                return TRUE;
+            }
+        }
+    }
+
     if (showGUI) {
         if (uMsg == WM_SETCURSOR) {
             SetCursor(nullptr);
@@ -359,6 +405,10 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
             ImGui::Separator();
             ImGui::Spacing();
 
+            ImGui::Text("• [F1] Salam Selamat Datang (Midnight Street Garage)");
+            ImGui::Text("• [F2] Ucapan Terima Kasih");
+            ImGui::Spacing();
+
             ImGui::Text("• [Meka]");
             ImGui::Text("Roleplay mekanik dan modifikasi kendaraan.");
             ImGui::Spacing();
@@ -396,6 +446,12 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         // TAB 1: MEKA
         // =========================
         if (currentTab == 1) {
+            if (ImGui::Button("Salam Datang [F1]", ImVec2(250, 32))) SendWelcomeMSG();
+            ImGui::SameLine();
+            if (ImGui::Button("Terima Kasih [F2]", ImVec2(250, 32))) SendThanksMSG();
+
+            ImGui::Separator();
+
             if (ImGui::Button("Service", ImVec2(250, 32))) SendCommand("/service");
             ImGui::SameLine();
             if (ImGui::Button("Hood", ImVec2(250, 32))) SendCommand("/hood");
@@ -712,6 +768,7 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
             ImGui::Text("• Save Component System");
             ImGui::Text("• RGB Theme");
             ImGui::Text("• Calculator + Bill");
+            ImGui::Text("• Hotkey F1 (Welcome) & F2 (Thanks)");
             ImGui::Text("• ASI Plugin (SA-MP 0.3DL R1)");
 
             ImGui::Spacing();
@@ -755,7 +812,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved) {
 
     LoadData();
     sampapi::v03dl::RefInputBox()->AddCommand("lmeka", CmdLmeka);
-    AddChatMsg("[Vanthesmitch Rp Meka] Loaded! Use /lmeka", 0xFFFFD700);
+    AddChatMsg("[Vanthesmitch Rp Meka] Loaded! Use /lmeka | F1 Welcome | F2 Thanks", 0xFFFFD700);
 
     HookD3D9Device();
     return 0;
