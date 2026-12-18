@@ -65,7 +65,7 @@ ImVec4 rgb(int r, int g, int b, int a = 255) {
     return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
 }
 
-// Kirim command (/) atau chat karakter biasa di SA-MP 0.3DL R1 (aman, tanpa offset mentah)
+// Kirim command (/) atau chat karakter biasa di SA-MP 0.3DL R1 (aman, tanpa offset mentah & tanpa CDXUTEditBox)
 void SendCommand(const std::string& text) {
     if (text.empty()) return;
 
@@ -75,8 +75,8 @@ void SendCommand(const std::string& text) {
     if (text[0] == '/') {
         input->Send(text.c_str());
     } else {
-        // Masukkan teks biasa ke editbox chat, lalu kirim lewat ProcessInput()
-        input->m_pEditbox->SetText(text.c_str());
+        // Salin teks langsung ke buffer input CInput lalu proses sebagai chat biasa
+        strncpy_s(input->m_szInput, sizeof(input->m_szInput), text.c_str(), _TRUNCATE);
         input->ProcessInput();
     }
 }
