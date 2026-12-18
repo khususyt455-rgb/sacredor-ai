@@ -609,7 +609,6 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
                 if (!kalkulatorHasil.empty() && kalkulatorHasil != "Error") {
                     std::string pesan = "Baik sir/mam, total biaya kendaraan anda menjadi $" + kalkulatorHasil + ".";
                     SendCommand(pesan);
-                    AddChatMsg("[Bill Sent] " + pesan, 0xFFFFD700);
                 }
             }
 
