@@ -126,13 +126,16 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam);
 
         ImGuiIO& io = ImGui::GetIO();
+        // Hanya tahan mouse jika kursor benar-benar di atas jendela ImGui
         if (io.WantCaptureMouse &&
             (uMsg == WM_LBUTTONDOWN || uMsg == WM_LBUTTONUP ||
              uMsg == WM_RBUTTONDOWN || uMsg == WM_RBUTTONUP ||
              uMsg == WM_MOUSEWHEEL || uMsg == WM_MOUSEMOVE)) {
             return true;
         }
-        if (io.WantCaptureKeyboard &&
+        // Hanya tahan keyboard saat benar-benar mengetik di kotak InputText (WantTextInput)
+        // Agar WASD tetap langsung masuk ke game SA-MP untuk berjalan
+        if (io.WantTextInput &&
             (uMsg == WM_KEYDOWN || uMsg == WM_KEYUP || uMsg == WM_CHAR)) {
             return true;
         }
@@ -171,10 +174,14 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
 
     auto game = sampapi::v03dl::RefGame();
     if (showMenu) {
-        // Hanya panggil SetCursorMode jika mode kursor SA-MP bukan 3
-        // Supaya tidak berkedip tapi tetap muncul setelah kotak chat tertutup
+        // Mode 3 = CURSOR_LOCKCAM: kursor SA-MP muncul tanpa kedip, kamera tidak mutar
         if (game && game->m_nCursorMode != 3) {
             game->SetCursorMode(3, 0);
+        }
+        // Pastikan flag kunci kontrol pemain GTA SA (CPad::DisablePlayerControls) tidak aktif
+        // jika tidak sedang mengetik di kotak input ImGui
+        if (!io.WantTextInput) {
+            *(BYTE*)0xB73458 = 0; // Reset DisablePlayerControls (bDisablePlayerControls)
         }
     } else if (lastShowMenu && !showMenu) {
         if (game) {
