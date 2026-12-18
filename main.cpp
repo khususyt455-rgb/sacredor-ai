@@ -10,6 +10,7 @@
 #include "imgui/backends/imgui_impl_win32.h"
 #include "sampapi/0.3.DL-1/CChat.h"
 #include "sampapi/0.3.DL-1/CInput.h"
+#include "sampapi/0.3.DL-1/CGame.h"
 
 extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -26,6 +27,7 @@ static bool init = false;
 
 // State UI
 static bool showMenu = false;
+static bool lastShowMenu = false;
 static char targetID[16] = "";
 static char billName[64] = "";
 static int deliveryCity = 0;
@@ -34,6 +36,19 @@ static int deliveryCity = 0;
 static int ramen = 0, teriyaki = 0, padang = 0, samosa = 0;
 static int matcha = 0, boba = 0, yuzu = 0, dimsum = 0, kakigori = 0;
 static bool isSending = false;
+
+void ToggleCursor(bool show) {
+    auto game = sampapi::v03dl::RefGame();
+    if (game) {
+        if (show) {
+            // Mode 2 = Lock kamera, tampilkan kursor & bebaskan klik
+            game->SetCursorMode(2, 0);
+        } else {
+            // Mode 0 = Normal (kursor disembunyikan, kontrol kembali ke karakter)
+            game->SetCursorMode(0, 1);
+        }
+    }
+}
 
 void SendSampChat(const std::string& msg) {
     auto chat = sampapi::v03dl::RefChat();
@@ -111,6 +126,7 @@ void SendRP(const std::string& id) {
 
 void __cdecl CmdSacredor(const char* params) {
     showMenu = !showMenu;
+    ToggleCursor(showMenu);
     SendSampChat(showMenu ? "[SacredOR] Menu DIBUKA" : "[SacredOR] Menu DITUTUP");
 }
 
@@ -147,6 +163,12 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         oWndProc = (WNDPROC)SetWindowLongPtr(window, GWL_WNDPROC, (LONG_PTR)WndProc);
 
         init = true;
+    }
+
+    // Sinkronisasi kursor jika menu ditutup lewat tombol X pada jendela ImGui
+    if (showMenu != lastShowMenu) {
+        ToggleCursor(showMenu);
+        lastShowMenu = showMenu;
     }
 
     if (showMenu) {
@@ -234,13 +256,11 @@ void HookD3D9Device() {
     pVTable = *reinterpret_cast<void***>(pDevice);
     DWORD oldProtect;
 
-    // Hook Reset (index 16)
     VirtualProtect(&pVTable[16], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect);
     oReset = reinterpret_cast<Reset_t>(pVTable[16]);
     pVTable[16] = reinterpret_cast<void*>(hkReset);
     VirtualProtect(&pVTable[16], sizeof(void*), oldProtect, &oldProtect);
 
-    // Hook EndScene (index 42)
     VirtualProtect(&pVTable[42], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect);
     oEndScene = reinterpret_cast<EndScene_t>(pVTable[42]);
     pVTable[42] = reinterpret_cast<void*>(hkEndScene);
