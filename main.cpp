@@ -133,8 +133,7 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
              uMsg == WM_MOUSEWHEEL || uMsg == WM_MOUSEMOVE)) {
             return true;
         }
-        // Hanya tahan keyboard saat benar-benar mengetik di kotak InputText (WantTextInput)
-        // Agar WASD tetap langsung masuk ke game SA-MP untuk berjalan
+        // Hanya tahan keyboard saat benar-benar mengetik di kotak InputText
         if (io.WantTextInput &&
             (uMsg == WM_KEYDOWN || uMsg == WM_KEYUP || uMsg == WM_CHAR)) {
             return true;
@@ -174,14 +173,11 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
 
     auto game = sampapi::v03dl::RefGame();
     if (showMenu) {
-        // Mode 3 = CURSOR_LOCKCAM: kursor SA-MP muncul tanpa kedip, kamera tidak mutar
-        if (game && game->m_nCursorMode != 3) {
-            game->SetCursorMode(3, 0);
+        if (game && game->m_nCursorMode != 2) {
+            game->SetCursorMode(2, 0);
         }
-        // Pastikan flag kunci kontrol pemain GTA SA (CPad::DisablePlayerControls) tidak aktif
-        // jika tidak sedang mengetik di kotak input ImGui
         if (!io.WantTextInput) {
-            *(BYTE*)0xB73458 = 0; // Reset DisablePlayerControls (bDisablePlayerControls)
+            *(BYTE*)0xB73458 = 0; // Buka kunci kontrol pemain supaya WASD tetap jalan
         }
     } else if (lastShowMenu && !showMenu) {
         if (game) {
