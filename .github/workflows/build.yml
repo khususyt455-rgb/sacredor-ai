@@ -1,0 +1,50 @@
+name: Build ASI (x86)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Libraries (ImGui, Kiero, SAMP-API)
+        shell: cmd
+        run: |
+          mkdir libs
+          git clone --depth 1 https://github.com/ocornut/imgui.git libs/imgui
+          git clone --depth 1 https://github.com/Rebzzel/kiero.git libs/kiero
+          git clone --depth 1 https://github.com/BlastHackNet/SAMP-API.git libs/sampapi_repo
+          xcopy /E /I /Y libs\sampapi_repo\include\sampapi libs\sampapi
+
+      - name: Setup MSVC x86
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Compile to ASI
+        shell: cmd
+        run: |
+          cl /nologo /O2 /LD /MT /std:c++17 /EHsc ^
+          /I"libs" /I"libs/imgui" /I"libs/imgui/backends" /I"libs/kiero" ^
+          main.cpp ^
+          libs/imgui/imgui.cpp ^
+          libs/imgui/imgui_draw.cpp ^
+          libs/imgui/imgui_tables.cpp ^
+          libs/imgui/imgui_widgets.cpp ^
+          libs/imgui/backends/imgui_impl_dx9.cpp ^
+          libs/imgui/backends/imgui_impl_win32.cpp ^
+          libs/kiero/kiero.cpp ^
+          d3d9.lib user32.lib gdi32.lib ^
+          /link /OUT:SacredOrderASI.asi
+
+      - name: Upload ASI Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SacredOrderASI
+          path: SacredOrderASI.asi
