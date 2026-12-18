@@ -41,10 +41,8 @@ void ToggleCursor(bool show) {
     auto game = sampapi::v03dl::RefGame();
     if (game) {
         if (show) {
-            // Mode 2 = Lock kamera, tampilkan kursor & bebaskan klik
             game->SetCursorMode(2, 0);
         } else {
-            // Mode 0 = Normal (kursor disembunyikan, kontrol kembali ke karakter)
             game->SetCursorMode(0, 1);
         }
     }
@@ -126,7 +124,6 @@ void SendRP(const std::string& id) {
 
 void __cdecl CmdSacredor(const char* params) {
     showMenu = !showMenu;
-    ToggleCursor(showMenu);
     SendSampChat(showMenu ? "[SacredOR] Menu DIBUKA" : "[SacredOR] Menu DITUTUP");
 }
 
@@ -155,9 +152,6 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         window = params.hFocusWindow;
 
         ImGui::CreateContext();
-        ImGuiIO& io = ImGui::GetIO();
-        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-
         ImGui_ImplWin32_Init(window);
         ImGui_ImplDX9_Init(pDevice);
         oWndProc = (WNDPROC)SetWindowLongPtr(window, GWL_WNDPROC, (LONG_PTR)WndProc);
@@ -165,11 +159,16 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         init = true;
     }
 
-    // Sinkronisasi kursor jika menu ditutup lewat tombol X pada jendela ImGui
-    if (showMenu != lastShowMenu) {
-        ToggleCursor(showMenu);
-        lastShowMenu = showMenu;
+    ImGuiIO& io = ImGui::GetIO();
+    io.MouseDrawCursor = showMenu;
+
+    // Pastikan mode kursor SA-MP tetap aktif selama menu terbuka
+    if (showMenu) {
+        ToggleCursor(true);
+    } else if (lastShowMenu && !showMenu) {
+        ToggleCursor(false);
     }
+    lastShowMenu = showMenu;
 
     if (showMenu) {
         ImGui_ImplDX9_NewFrame();
