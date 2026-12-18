@@ -41,7 +41,9 @@ void ToggleCursor(bool show) {
     auto game = sampapi::v03dl::RefGame();
     if (game) {
         if (show) {
-            game->SetCursorMode(2, 0);
+            // Mode 3 = CURSOR_LOCKCAM: kursor muncul, kamera tidak ikut mutar,
+            // tapi karakter tetap bisa jalan pakai keyboard (WASD, dll.)
+            game->SetCursorMode(3, 0);
         } else {
             game->SetCursorMode(0, 1);
         }
@@ -133,7 +135,20 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             SetCursor(nullptr);
             return TRUE;
         }
-        if (ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam)) {
+
+        // Beri tahu ImGui soal event input, tapi hanya tahan (block) jika kursor/ketikan
+        // sedang aktif di dalam menu ImGui agar di luar menu tetap bisa klik game & jalan
+        ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam);
+
+        ImGuiIO& io = ImGui::GetIO();
+        if (io.WantCaptureMouse &&
+            (uMsg == WM_LBUTTONDOWN || uMsg == WM_LBUTTONUP ||
+             uMsg == WM_RBUTTONDOWN || uMsg == WM_RBUTTONUP ||
+             uMsg == WM_MOUSEWHEEL || uMsg == WM_MOUSEMOVE)) {
+            return true;
+        }
+        if (io.WantCaptureKeyboard &&
+            (uMsg == WM_KEYDOWN || uMsg == WM_KEYUP || uMsg == WM_CHAR)) {
             return true;
         }
     }
@@ -169,7 +184,6 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
     ImGuiIO& io = ImGui::GetIO();
     io.MouseDrawCursor = false;
 
-    // Pastikan mode kursor SA-MP tetap aktif selama menu terbuka
     if (showMenu) {
         ToggleCursor(true);
     } else if (lastShowMenu && !showMenu) {
