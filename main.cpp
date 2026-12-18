@@ -8,17 +8,19 @@
 #include "imgui/imgui.h"
 #include "imgui/backends/imgui_impl_dx9.h"
 #include "imgui/backends/imgui_impl_win32.h"
-#include "kiero/kiero.h"
 #include "sampapi/0.3.DL-1/CChat.h"
 #include "sampapi/0.3.DL-1/CInput.h"
 
 extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-typedef long(__stdcall* EndScene)(LPDIRECT3DDEVICE9);
+typedef long(__stdcall* EndScene_t)(LPDIRECT3DDEVICE9);
+typedef long(__stdcall* Reset_t)(LPDIRECT3DDEVICE9, D3DPRESENT_PARAMETERS*);
 typedef LRESULT(CALLBACK* WNDPROC)(HWND, UINT, WPARAM, LPARAM);
 
-static EndScene oEndScene = nullptr;
+static EndScene_t oEndScene = nullptr;
+static Reset_t oReset = nullptr;
 static WNDPROC oWndProc = nullptr;
+static void** pVTable = nullptr;
 static HWND window = nullptr;
 static bool init = false;
 
@@ -119,6 +121,17 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
     return CallWindowProc(oWndProc, hWnd, uMsg, wParam, lParam);
 }
 
+long __stdcall hkReset(LPDIRECT3DDEVICE9 pDevice, D3DPRESENT_PARAMETERS* pPresentationParameters) {
+    if (init) {
+        ImGui_ImplDX9_InvalidateDeviceObjects();
+    }
+    long result = oReset(pDevice, pPresentationParameters);
+    if (init && result >= 0) {
+        ImGui_ImplDX9_CreateDeviceObjects();
+    }
+    return result;
+}
+
 long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
     if (!init) {
         D3DDEVICE_CREATION_PARAMETERS params;
@@ -141,6 +154,7 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
+        ImGui::SetNextWindowSize(ImVec2(320, 480), ImGuiCond_FirstUseEver);
         ImGui::Begin("Sacred Oriental Eatery", &showMenu);
 
         ImGui::InputText("ID Player", targetID, sizeof(targetID));
@@ -210,16 +224,36 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
     return oEndScene(pDevice);
 }
 
+void HookD3D9Device() {
+    LPDIRECT3DDEVICE9 pDevice = nullptr;
+    while (!pDevice) {
+        pDevice = *reinterpret_cast<LPDIRECT3DDEVICE9*>(0xC97C28);
+        Sleep(100);
+    }
+
+    pVTable = *reinterpret_cast<void***>(pDevice);
+    DWORD oldProtect;
+
+    // Hook Reset (index 16)
+    VirtualProtect(&pVTable[16], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect);
+    oReset = reinterpret_cast<Reset_t>(pVTable[16]);
+    pVTable[16] = reinterpret_cast<void*>(hkReset);
+    VirtualProtect(&pVTable[16], sizeof(void*), oldProtect, &oldProtect);
+
+    // Hook EndScene (index 42)
+    VirtualProtect(&pVTable[42], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect);
+    oEndScene = reinterpret_cast<EndScene_t>(pVTable[42]);
+    pVTable[42] = reinterpret_cast<void*>(hkEndScene);
+    VirtualProtect(&pVTable[42], sizeof(void*), oldProtect, &oldProtect);
+}
+
 DWORD WINAPI MainThread(LPVOID lpReserved) {
     while (sampapi::v03dl::RefInputBox() == nullptr) {
         Sleep(100);
     }
 
     sampapi::v03dl::RefInputBox()->AddCommand("sacredor", CmdSacredor);
-
-    if (kiero::init(kiero::RenderType::D3D9) == kiero::Status::Success) {
-        kiero::bind(42, (void**)&oEndScene, hkEndScene);
-    }
+    HookD3D9Device();
 
     return 0;
 }
