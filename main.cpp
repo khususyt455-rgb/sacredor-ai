@@ -11,8 +11,8 @@
 // 2. Kiero (kiero.h) untuk hook DirectX9 EndScene & Reset
 // 3. SAMPAPI (versi 0.3DL-R1) untuk register command & send chat
 #include "imgui/imgui.h"
-#include "imgui/imgui_impl_dx9.h"
-#include "imgui/imgui_impl_win32.h"
+#include "imgui/backends/imgui_impl_dx9.h"
+#include "imgui/backends/imgui_impl_win32.h"
 #include "kiero/kiero.h"
 #include "sampapi/0.3.DL-1/CChat.h"
 #include "sampapi/0.3.DL-1/CInput.h"
