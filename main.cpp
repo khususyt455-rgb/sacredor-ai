@@ -1,3 +1,4 @@
+#define NOMINMAX
 #include <windows.h>
 #include <d3d9.h>
 #include <string>
@@ -333,7 +334,7 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         ImGui::Begin("Vanthesmitch Rp Meka", &showGUI);
 
         // Tab Buttons
-        if ImGui::Button("[Petunjuk]", ImVec2(80, 30))) currentTab = 0;
+        if (ImGui::Button("[Petunjuk]", ImVec2(80, 30))) currentTab = 0;
         ImGui::SameLine();
         if (ImGui::Button("[Meka]", ImVec2(65, 30))) currentTab = 1;
         ImGui::SameLine();
