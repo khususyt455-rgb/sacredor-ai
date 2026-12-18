@@ -128,8 +128,14 @@ void __cdecl CmdSacredor(const char* params) {
 }
 
 LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-    if (showMenu && ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam)) {
-        return true;
+    if (showMenu) {
+        if (uMsg == WM_SETCURSOR) {
+            SetCursor(nullptr);
+            return TRUE;
+        }
+        if (ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam)) {
+            return true;
+        }
     }
     return CallWindowProc(oWndProc, hWnd, uMsg, wParam, lParam);
 }
@@ -152,6 +158,7 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         window = params.hFocusWindow;
 
         ImGui::CreateContext();
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
         ImGui_ImplWin32_Init(window);
         ImGui_ImplDX9_Init(pDevice);
         oWndProc = (WNDPROC)SetWindowLongPtr(window, GWL_WNDPROC, (LONG_PTR)WndProc);
@@ -160,7 +167,7 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
     }
 
     ImGuiIO& io = ImGui::GetIO();
-    io.MouseDrawCursor = showMenu;
+    io.MouseDrawCursor = false;
 
     // Pastikan mode kursor SA-MP tetap aktif selama menu terbuka
     if (showMenu) {
