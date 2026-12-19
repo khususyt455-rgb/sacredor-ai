@@ -58,6 +58,7 @@ static int uiColorB = 80;
 // Save File Path (disimpan sejajar dengan file .asi / folder GTA SA)
 static std::string saveFile = "mechanic_save.txt";
 static bool isProcessingDo = false;
+static bool isSendingChat = false;
 
 // =========================
 // HELPER FUNCTIONS
@@ -74,41 +75,54 @@ void SendCommand(const std::string& text) {
 
     if (text[0] == '/') {
         input->Send(text.c_str());
-    } else {
-        // Buka chat input, isi teks lewat clipboard (Ctrl+V), lalu tekan Enter
-        // Aman, tidak pernah crash, dan terkirim sebagai chat karakter biasa
-        if (OpenClipboard(window)) {
-            EmptyClipboard();
-            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
-            if (hMem) {
-                memcpy(GlobalLock(hMem), text.c_str(), text.size() + 1);
-                GlobalUnlock(hMem);
-                SetClipboardData(CF_TEXT, hMem);
-            }
-            CloseClipboard();
-        }
-
-        std::thread([]() {
-            // Simulasi tekan 'T' untuk buka chat SA-MP
-            keybd_event(0x54, 0, 0, 0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            keybd_event(0x54, 0, KEYEVENTF_KEYUP, 0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
-
-            // Simulasi Ctrl+V untuk paste teks
-            keybd_event(VK_CONTROL, 0, 0, 0);
-            keybd_event(0x56, 0, 0, 0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            keybd_event(0x56, 0, KEYEVENTF_KEYUP, 0);
-            keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
-
-            // Simulasi Enter untuk kirim chat
-            keybd_event(VK_RETURN, 0, 0, 0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0);
-        }).detach();
+        return;
     }
+
+    if (isSendingChat) return;
+    isSendingChat = true;
+
+    if (OpenClipboard(nullptr)) {
+        EmptyClipboard();
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
+        if (hMem) {
+            void* pMem = GlobalLock(hMem);
+            if (pMem) {
+                memcpy(pMem, text.c_str(), text.size() + 1);
+                GlobalUnlock(hMem);
+                if (!SetClipboardData(CF_TEXT, hMem)) {
+                    GlobalFree(hMem);
+                }
+            } else {
+                GlobalFree(hMem);
+            }
+        }
+        CloseClipboard();
+    }
+
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        // Tekan 'T' untuk buka chat
+        keybd_event('T', 0, 0, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        keybd_event('T', 0, KEYEVENTF_KEYUP, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+        // Ctrl+V
+        keybd_event(VK_CONTROL, 0, 0, 0);
+        keybd_event('V', 0, 0, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        keybd_event('V', 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+        // Enter
+        keybd_event(VK_RETURN, 0, 0, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0);
+
+        isSendingChat = false;
+    }).detach();
 }
 
 void SendWelcomeMSG() {
