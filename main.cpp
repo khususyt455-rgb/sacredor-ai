@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cmath>
 #include <iomanip>
+#include <cstring>
 
 #include "imgui/imgui.h"
 #include "imgui/backends/imgui_impl_dx9.h"
@@ -18,9 +19,6 @@
 #include "sampapi/0.3.DL-1/CChat.h"
 #include "sampapi/0.3.DL-1/CInput.h"
 #include "sampapi/0.3.DL-1/CGame.h"
-#include "sampapi/0.3.DL-1/CNetGame.h"
-#include "sampapi/0.3.DL-1/CPlayerPool.h"
-#include "sampapi/0.3.DL-1/CLocalPlayer.h"
 
 extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -68,21 +66,48 @@ ImVec4 rgb(int r, int g, int b, int a = 255) {
     return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
 }
 
-// Kirim command (/) atau chat karakter biasa via CLocalPlayer::Chat
 void SendCommand(const std::string& text) {
     if (text.empty()) return;
 
+    auto input = sampapi::v03dl::RefInputBox();
+    if (!input) return;
+
     if (text[0] == '/') {
-        auto input = sampapi::v03dl::RefInputBox();
-        if (input) input->Send(text.c_str());
+        input->Send(text.c_str());
     } else {
-        auto netGame = sampapi::v03dl::RefNetGame();
-        if (netGame && netGame->GetPlayerPool()) {
-            auto localPlayer = netGame->GetPlayerPool()->GetLocalPlayer();
-            if (localPlayer) {
-                localPlayer->Chat(text.c_str());
+        // Buka chat input, isi teks lewat clipboard (Ctrl+V), lalu tekan Enter
+        // Aman, tidak pernah crash, dan terkirim sebagai chat karakter biasa
+        if (OpenClipboard(window)) {
+            EmptyClipboard();
+            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
+            if (hMem) {
+                memcpy(GlobalLock(hMem), text.c_str(), text.size() + 1);
+                GlobalUnlock(hMem);
+                SetClipboardData(CF_TEXT, hMem);
             }
+            CloseClipboard();
         }
+
+        std::thread([]() {
+            // Simulasi tekan 'T' untuk buka chat SA-MP
+            keybd_event(0x54, 0, 0, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            keybd_event(0x54, 0, KEYEVENTF_KEYUP, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+            // Simulasi Ctrl+V untuk paste teks
+            keybd_event(VK_CONTROL, 0, 0, 0);
+            keybd_event(0x56, 0, 0, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            keybd_event(0x56, 0, KEYEVENTF_KEYUP, 0);
+            keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+            // Simulasi Enter untuk kirim chat
+            keybd_event(VK_RETURN, 0, 0, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0);
+        }).detach();
     }
 }
 
