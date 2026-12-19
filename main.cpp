@@ -293,18 +293,18 @@ void __cdecl CmdLmeka(const char* params) {
 // WNDPROC HOOK
 // =========================
 LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-    // Hotkey F1 dan F2 (jalan kapan saja selama tidak sedang mengetik di chat/input)
+    // Hotkey F2 dan F3 (jalan kapan saja selama tidak sedang mengetik di chat/input)
     if (uMsg == WM_KEYDOWN && !(lParam & 0x40000000)) {
         auto input = sampapi::v03dl::RefInputBox();
         bool chatOpen = (input && input->m_bEnabled);
         bool imguiTyping = (init && showGUI && ImGui::GetIO().WantTextInput);
 
         if (!chatOpen && !imguiTyping) {
-            if (wParam == VK_F1) {
+            if (wParam == VK_F2) {
                 SendWelcomeMSG();
                 return TRUE;
             }
-            if (wParam == VK_F2) {
+            if (wParam == VK_F3) {
                 SendThanksMSG();
                 return TRUE;
             }
@@ -424,8 +424,8 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
             ImGui::Separator();
             ImGui::Spacing();
 
-            ImGui::Text("• [F1] Salam Selamat Datang (Midnight Street Garage)");
-            ImGui::Text("• [F2] Ucapan Terima Kasih");
+            ImGui::Text("• [F2] Salam Selamat Datang (Midnight Street Garage)");
+            ImGui::Text("• [F3] Ucapan Terima Kasih");
             ImGui::Spacing();
 
             ImGui::Text("• [Meka]");
@@ -465,9 +465,9 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         // TAB 1: MEKA
         // =========================
         if (currentTab == 1) {
-            if (ImGui::Button("Salam Datang [F1]", ImVec2(250, 32))) SendWelcomeMSG();
+            if (ImGui::Button("Salam Datang [F2]", ImVec2(250, 32))) SendWelcomeMSG();
             ImGui::SameLine();
-            if (ImGui::Button("Terima Kasih [F2]", ImVec2(250, 32))) SendThanksMSG();
+            if (ImGui::Button("Terima Kasih [F3]", ImVec2(250, 32))) SendThanksMSG();
 
             ImGui::Separator();
 
@@ -787,7 +787,7 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
             ImGui::Text("• Save Component System");
             ImGui::Text("• RGB Theme");
             ImGui::Text("• Calculator + Bill");
-            ImGui::Text("• Hotkey F1 (Welcome) & F2 (Thanks)");
+            ImGui::Text("• Hotkey F2 (Welcome) & F3 (Thanks)");
             ImGui::Text("• ASI Plugin (SA-MP 0.3DL R1)");
 
             ImGui::Spacing();
@@ -831,7 +831,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved) {
 
     LoadData();
     sampapi::v03dl::RefInputBox()->AddCommand("lmeka", CmdLmeka);
-    AddChatMsg("[Vanthesmitch Rp Meka] Loaded! Use /lmeka | F1 Welcome | F2 Thanks", 0xFFFFD700);
+    AddChatMsg("[Vanthesmitch Rp Meka] Loaded! Use /lmeka | F2 Welcome | F3 Thanks", 0xFFFFD700);
 
     HookD3D9Device();
     return 0;
