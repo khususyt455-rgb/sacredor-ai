@@ -18,6 +18,9 @@
 #include "sampapi/0.3.DL-1/CChat.h"
 #include "sampapi/0.3.DL-1/CInput.h"
 #include "sampapi/0.3.DL-1/CGame.h"
+#include "sampapi/0.3.DL-1/CNetGame.h"
+#include "sampapi/0.3.DL-1/CPlayerPool.h"
+#include "sampapi/0.3.DL-1/CLocalPlayer.h"
 
 extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -65,19 +68,21 @@ ImVec4 rgb(int r, int g, int b, int a = 255) {
     return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
 }
 
-// Kirim command (/) atau chat karakter biasa di SA-MP 0.3DL R1 (aman, tanpa offset mentah & tanpa CDXUTEditBox)
+// Kirim command (/) atau chat karakter biasa via CLocalPlayer::Chat
 void SendCommand(const std::string& text) {
     if (text.empty()) return;
 
-    auto input = sampapi::v03dl::RefInputBox();
-    if (!input) return;
-
     if (text[0] == '/') {
-        input->Send(text.c_str());
+        auto input = sampapi::v03dl::RefInputBox();
+        if (input) input->Send(text.c_str());
     } else {
-        // Salin teks langsung ke buffer input CInput lalu proses sebagai chat biasa
-        strncpy_s(input->m_szInput, sizeof(input->m_szInput), text.c_str(), _TRUNCATE);
-        input->ProcessInput();
+        auto netGame = sampapi::v03dl::RefNetGame();
+        if (netGame && netGame->GetPlayerPool()) {
+            auto localPlayer = netGame->GetPlayerPool()->GetLocalPlayer();
+            if (localPlayer) {
+                localPlayer->Chat(text.c_str());
+            }
+        }
     }
 }
 
