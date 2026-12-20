@@ -1,4 +1,4 @@
-name: Build JGRPTranslator ASI
+name: Build AutoTranslate ASI
 
 on:
   push:
@@ -8,51 +8,47 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download Dependencies (ImGui, Kiero, sampapi)
-        shell: cmd
-        run: |
-          if not exist deps mkdir deps
-          git clone --depth 1 https://github.com/ocornut/imgui.git deps/imgui
-          git clone --depth 1 https://github.com/Rebzzel/kiero.git deps/kiero
-          git clone --depth 1 https://github.com/BlastHackNet/SAMP-API.git deps/sampapi
-
-      - name: Setup MSVC x86
+      - name: Setup MSVC x86 (32-bit)
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x86
 
-      - name: Compile JGRPTranslator.asi
+      - name: Download Dependencies (ImGui & MinHook)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path deps
+          git clone --depth 1 https://github.com/ocornut/imgui.git deps/imgui
+          git clone --depth 1 https://github.com/TsudaKageyu/minhook.git deps/minhook
+
+      - name: Compile AutoTranslate.asi
         shell: cmd
         run: |
-          set SRC=src\main.cpp
-          if not exist %SRC% set SRC=main.cpp
-          if not exist %SRC% (
-            echo [ERROR] main.cpp tidak ditemukan di root maupun di folder src/
-            exit /b 1
-          )
-          cl /nologo /std:c++17 /O2 /MT /LD /EHsc ^
-            /I deps/imgui /I deps/imgui/backends /I deps/kiero /I deps/sampapi/include ^
-            %SRC% ^
-            deps/imgui/imgui.cpp deps/imgui/imgui_draw.cpp deps/imgui/imgui_tables.cpp deps/imgui/imgui_widgets.cpp ^
-            deps/imgui/backends/imgui_impl_dx9.cpp deps/imgui/backends/imgui_impl_win32.cpp ^
-            deps/kiero/kiero.cpp ^
-            deps/sampapi/src/sampapi/sampapi.cpp ^
-            deps/sampapi/src/sampapi/CVector.cpp ^
-            deps/sampapi/src/sampapi/0.3.DL-1/CChat.cpp ^
-            deps/sampapi/src/sampapi/0.3.DL-1/CInput.cpp ^
-            deps/sampapi/src/sampapi/0.3.DL-1/CGame.cpp ^
-            /Fe:JGRPTranslator.asi ^
-            /link winhttp.lib crypt32.lib d3d9.lib
+          if not exist build mkdir build
+          cl /std:c++17 /O2 /MT /LD /EHsc ^
+            /I deps/imgui ^
+            /I deps/imgui/backends ^
+            /I deps/minhook/include ^
+            src/main.cpp ^
+            deps/imgui/imgui.cpp ^
+            deps/imgui/imgui_draw.cpp ^
+            deps/imgui/imgui_tables.cpp ^
+            deps/imgui/imgui_widgets.cpp ^
+            deps/imgui/backends/imgui_impl_win32.cpp ^
+            deps/imgui/backends/imgui_impl_dx9.cpp ^
+            deps/minhook/src/buffer.c ^
+            deps/minhook/src/hook.c ^
+            deps/minhook/src/trampoline.c ^
+            deps/minhook/src/hde/hde32.c ^
+            /Fe:build/AutoTranslate.asi ^
+            /link d3d9.lib user32.lib winhttp.lib
 
-      - name: Upload Artifact
+      - name: Upload ASI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: JGRPTranslator-V15.00
-          path: |
-            JGRPTranslator.asi
-            config/JGRPTranslator.ini
-            JGRPTranslator.ini
+          name: AutoTranslate-ASI
+          path: build/AutoTranslate.asi
