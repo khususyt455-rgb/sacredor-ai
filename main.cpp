@@ -10,6 +10,7 @@
 #include <atomic>
 #include <mutex>
 #include <queue>
+#include <condition_variable>
 #include <algorithm>
 #include <fstream>
 #include <cstdio>
@@ -56,8 +57,17 @@ static SampOffsets g_Offsets = {
 };
 
 // ==========================================
-// STATE & KONFIGURASI
+// PROVIDER AI & KONFIGURASI
 // ==========================================
+enum class ApiProvider {
+    GEMINI = 0,
+    OPENAI,
+    GROQ,
+    OPENROUTER,
+    MISTRAL,
+    CUSTOM
+};
+
 enum class TranslateStyle {
     OFF,
     GANGSTER,
@@ -79,6 +89,27 @@ struct QueuedAction {
     std::string text;
 };
 
+struct TranslateJob {
+    bool isCommand;
+    bool isTest;
+    bool isCdecl;
+    void* chatThisPtr;
+    std::string prefix;   // "/me " atau "/do " atau ""
+    std::string origText;
+    TranslateStyle style;
+    size_t maxLen;
+};
+
+struct ProviderEndpoint {
+    std::string name;
+    std::string host;
+    std::string chatPath;
+    std::string modelsPath;
+    std::string apiKey;
+    std::string model;
+    float temperature;
+};
+
 HMODULE g_hModule = nullptr;
 std::string g_IniPath;
 std::string g_LogPath;
@@ -89,22 +120,40 @@ std::atomic<bool> g_MenuOpen(false);
 std::atomic<bool> g_ImGuiInit(false);
 std::atomic<bool> g_FetchingModels(false);
 std::atomic<bool> g_ReduceVocatives(true);
+std::atomic<bool> g_EchoResult(false);
+std::atomic<bool> g_SendOriginalOnFail(false);
 std::atomic<TranslateStyle> g_CurrentStyle(TranslateStyle::OFF);
 
 std::mutex g_QueueMutex;
 std::queue<QueuedAction> g_SendQueue;
 
+std::mutex g_JobMutex;
+std::condition_variable g_JobCv;
+std::queue<TranslateJob> g_JobQueue;
+
 std::mutex g_ConfigMutex;
-std::string g_ApiKey = "gsk_MASUKKAN_API_KEY_GROQ_ANDA_DISINI";
+ApiProvider g_Provider = ApiProvider::GEMINI;
+std::string g_ApiKey = "MASUKKAN_API_KEY_ANDA_DISINI";
 std::string g_Model  = "";
-std::string g_LastStatus = "Siap. Pilih mode & model Groq.";
+std::string g_CustomHost = "";
+std::string g_CustomChatPath = "/v1/chat/completions";
+std::string g_CustomModelsPath = "/v1/models";
+float g_Temperature = 0.25f;
+std::string g_LastStatus = "Siap. Pilih provider, isi API key, lalu Ambil Daftar Model.";
 std::vector<std::string> g_FetchedModels;
+
+// Buffer khusus UI (hanya diakses dari thread render / inisialisasi)
+int  g_UiProviderIdx = 0;
 char g_ApiKeyBuf[256] = { 0 };
 char g_ModelBuf[128]  = { 0 };
+char g_CustomHostBuf[128] = { 0 };
+char g_CustomChatPathBuf[128] = { 0 };
+char g_CustomModelsPathBuf[128] = { 0 };
+float g_UiTemp = 0.25f;
 bool g_ShowKey = false;
 
 std::mutex g_HistoryMutex;
-std::vector<std::string> g_RecentOutputs; // 3 output chat terakhir untuk anti-spam panggilan
+std::vector<std::string> g_RecentOutputs; // 5 output chat terakhir untuk anti-spam panggilan
 
 bool g_HasCodSmp = false;
 bool g_HasSampAddon = false;
@@ -303,7 +352,7 @@ bool GetCodeSection(DWORD base, DWORD* outStart, DWORD* outSize) {
 }
 
 // ==========================================
-// STRING & KONFIGURASI (.INI)
+// STRING & PROVIDER HELPERS
 // ==========================================
 std::string ToLowerSafe(const std::string& s) {
     std::string out = s;
@@ -319,6 +368,22 @@ std::string Trim(const std::string& s) {
     return s.substr(start, end - start);
 }
 
+std::string CollapseSpaces(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    bool prevSpace = false;
+    for (char c : s) {
+        if (c == ' ') {
+            if (!prevSpace) out.push_back(' ');
+            prevSpace = true;
+        } else {
+            out.push_back(c);
+            prevSpace = false;
+        }
+    }
+    return Trim(out);
+}
+
 std::string SanitizeToken(const std::string& raw) {
     std::string out;
     out.reserve(raw.size());
@@ -326,6 +391,108 @@ std::string SanitizeToken(const std::string& raw) {
         if (c > ' ' && c < 0x7F && c != '"' && c != '\'') out.push_back((char)c);
     }
     return out;
+}
+
+std::string CleanHost(std::string host) {
+    host = SanitizeToken(host);
+    std::string lower = ToLowerSafe(host);
+    if (lower.rfind("https://", 0) == 0) host = host.substr(8);
+    else if (lower.rfind("http://", 0) == 0) host = host.substr(7);
+    size_t slash = host.find('/');
+    if (slash != std::string::npos) host = host.substr(0, slash);
+    return host;
+}
+
+std::string CleanPath(std::string path, const char* fallback) {
+    path = SanitizeToken(path);
+    if (path.empty()) return fallback;
+    if (path.front() != '/') path.insert(path.begin(), '/');
+    return path;
+}
+
+std::wstring ToWide(const std::string& utf8) {
+    if (utf8.empty()) return L"";
+    int len = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), (int)utf8.size(), nullptr, 0);
+    if (len <= 0) return std::wstring(utf8.begin(), utf8.end());
+    std::wstring out(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), (int)utf8.size(), &out[0], len);
+    return out;
+}
+
+const char* GetProviderName(ApiProvider p) {
+    switch (p) {
+        case ApiProvider::GEMINI:     return "Gemini";
+        case ApiProvider::OPENAI:     return "OpenAI";
+        case ApiProvider::GROQ:       return "Groq";
+        case ApiProvider::OPENROUTER: return "OpenRouter";
+        case ApiProvider::MISTRAL:    return "Mistral";
+        case ApiProvider::CUSTOM:     return "Custom";
+        default:                      return "Gemini";
+    }
+}
+
+ApiProvider ParseProviderName(const std::string& raw, const std::string& apiKeyHint) {
+    std::string low = ToLowerSafe(Trim(raw));
+    if (low == "gemini" || low == "google") return ApiProvider::GEMINI;
+    if (low == "openai" || low == "gpt")    return ApiProvider::OPENAI;
+    if (low == "groq")                      return ApiProvider::GROQ;
+    if (low == "openrouter")                return ApiProvider::OPENROUTER;
+    if (low == "mistral")                   return ApiProvider::MISTRAL;
+    if (low == "custom")                    return ApiProvider::CUSTOM;
+
+    // Auto-deteksi dari prefix API key jika baris Provider kosong/lama
+    if (apiKeyHint.rfind("gsk_", 0) == 0)   return ApiProvider::GROQ;
+    if (apiKeyHint.rfind("AIza", 0) == 0)   return ApiProvider::GEMINI;
+    if (apiKeyHint.rfind("sk-or-", 0) == 0) return ApiProvider::OPENROUTER;
+    if (apiKeyHint.rfind("sk-", 0) == 0)    return ApiProvider::OPENAI;
+    return ApiProvider::GEMINI;
+}
+
+void FillEndpointForProvider(ApiProvider p, const std::string& customHost, const std::string& customChat,
+                             const std::string& customModels, ProviderEndpoint* out) {
+    out->name = GetProviderName(p);
+    switch (p) {
+        case ApiProvider::GEMINI:
+            out->host = "generativelanguage.googleapis.com";
+            out->chatPath = "/v1beta/openai/chat/completions";
+            out->modelsPath = "/v1beta/openai/models";
+            break;
+        case ApiProvider::OPENAI:
+            out->host = "api.openai.com";
+            out->chatPath = "/v1/chat/completions";
+            out->modelsPath = "/v1/models";
+            break;
+        case ApiProvider::GROQ:
+            out->host = "api.groq.com";
+            out->chatPath = "/openai/v1/chat/completions";
+            out->modelsPath = "/openai/v1/models";
+            break;
+        case ApiProvider::OPENROUTER:
+            out->host = "openrouter.ai";
+            out->chatPath = "/api/v1/chat/completions";
+            out->modelsPath = "/api/v1/models";
+            break;
+        case ApiProvider::MISTRAL:
+            out->host = "api.mistral.ai";
+            out->chatPath = "/v1/chat/completions";
+            out->modelsPath = "/v1/models";
+            break;
+        case ApiProvider::CUSTOM:
+            out->host = CleanHost(customHost);
+            out->chatPath = CleanPath(customChat, "/v1/chat/completions");
+            out->modelsPath = CleanPath(customModels, "/v1/models");
+            break;
+    }
+}
+
+ProviderEndpoint SnapshotConfig() {
+    ProviderEndpoint ep;
+    std::lock_guard<std::mutex> lock(g_ConfigMutex);
+    FillEndpointForProvider(g_Provider, g_CustomHost, g_CustomChatPath, g_CustomModelsPath, &ep);
+    ep.apiKey = g_ApiKey;
+    ep.model = g_Model;
+    ep.temperature = std::clamp(g_Temperature, 0.0f, 1.0f);
+    return ep;
 }
 
 bool IsWordChar(char c) {
@@ -349,7 +516,7 @@ bool ContainsWordCI(const std::string& lowerText, const char* word) {
 void RecordRecentOutput(const std::string& text) {
     std::lock_guard<std::mutex> lock(g_HistoryMutex);
     g_RecentOutputs.push_back(ToLowerSafe(text));
-    if (g_RecentOutputs.size() > 3) {
+    if (g_RecentOutputs.size() > 5) {
         g_RecentOutputs.erase(g_RecentOutputs.begin());
     }
 }
@@ -380,6 +547,9 @@ std::vector<std::string> GetRecentBannedVocatives() {
     return banned;
 }
 
+// ==========================================
+// KONFIGURASI (.INI)
+// ==========================================
 void InitPaths() {
     char path[MAX_PATH] = { 0 };
     GetModuleFileNameA(g_hModule, path, MAX_PATH);
@@ -400,15 +570,33 @@ DWORD ReadHexOffset(const char* key, DWORD defaultVal) {
 }
 
 void SaveConfig() {
-    std::string apiKey, model;
+    ApiProvider p;
+    std::string apiKey, model, cHost, cChat, cModels;
+    float temp;
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
+        p = g_Provider;
         apiKey = g_ApiKey;
         model  = g_Model;
+        cHost = g_CustomHost;
+        cChat = g_CustomChatPath;
+        cModels = g_CustomModelsPath;
+        temp = std::clamp(g_Temperature, 0.0f, 1.0f);
     }
+
+    char tempBuf[16];
+    snprintf(tempBuf, sizeof(tempBuf), "%.2f", temp);
+
+    WritePrivateProfileStringA("Config", "Provider", GetProviderName(p), g_IniPath.c_str());
     WritePrivateProfileStringA("Config", "ApiKey", apiKey.c_str(), g_IniPath.c_str());
     WritePrivateProfileStringA("Config", "Model", model.c_str(), g_IniPath.c_str());
+    WritePrivateProfileStringA("Config", "Temperature", tempBuf, g_IniPath.c_str());
     WritePrivateProfileStringA("Config", "ReduceVocatives", g_ReduceVocatives.load() ? "1" : "0", g_IniPath.c_str());
+    WritePrivateProfileStringA("Config", "EchoResult", g_EchoResult.load() ? "1" : "0", g_IniPath.c_str());
+    WritePrivateProfileStringA("Config", "SendOriginalOnFail", g_SendOriginalOnFail.load() ? "1" : "0", g_IniPath.c_str());
+    WritePrivateProfileStringA("Config", "CustomHost", cHost.c_str(), g_IniPath.c_str());
+    WritePrivateProfileStringA("Config", "CustomChatPath", cChat.c_str(), g_IniPath.c_str());
+    WritePrivateProfileStringA("Config", "CustomModelsPath", cModels.c_str(), g_IniPath.c_str());
 }
 
 void LoadConfig(DWORD* outSendChatOverride) {
@@ -417,30 +605,73 @@ void LoadConfig(DWORD* outSendChatOverride) {
     check.close();
 
     if (!exists) {
+        WritePrivateProfileStringA("Config", "Provider", "Gemini", g_IniPath.c_str());
         WritePrivateProfileStringA("Config", "ApiKey", g_ApiKey.c_str(), g_IniPath.c_str());
-        WritePrivateProfileStringA("Config", "Model", g_Model.c_str(), g_IniPath.c_str());
+        WritePrivateProfileStringA("Config", "Model", "", g_IniPath.c_str());
+        WritePrivateProfileStringA("Config", "Temperature", "0.25", g_IniPath.c_str());
         WritePrivateProfileStringA("Config", "ReduceVocatives", "1", g_IniPath.c_str());
+        WritePrivateProfileStringA("Config", "EchoResult", "0", g_IniPath.c_str());
+        WritePrivateProfileStringA("Config", "SendOriginalOnFail", "0", g_IniPath.c_str());
+        WritePrivateProfileStringA("Config", "CustomHost", "", g_IniPath.c_str());
+        WritePrivateProfileStringA("Config", "CustomChatPath", "/v1/chat/completions", g_IniPath.c_str());
+        WritePrivateProfileStringA("Config", "CustomModelsPath", "/v1/models", g_IniPath.c_str());
         WritePrivateProfileStringA("Offsets", "SendChat", "", g_IniPath.c_str());
         WritePrivateProfileStringA("Offsets", "SendCmd", "", g_IniPath.c_str());
         WritePrivateProfileStringA("Offsets", "AddEntry", "", g_IniPath.c_str());
     }
 
+    char provBuf[64] = { 0 };
     char keyBuf[256] = { 0 };
     char modelBuf[128] = { 0 };
-    GetPrivateProfileStringA("Config", "ApiKey", g_ApiKey.c_str(), keyBuf, sizeof(keyBuf), g_IniPath.c_str());
-    GetPrivateProfileStringA("Config", "Model", g_Model.c_str(), modelBuf, sizeof(modelBuf), g_IniPath.c_str());
-    int reduceVoc = GetPrivateProfileIntA("Config", "ReduceVocatives", 1, g_IniPath.c_str());
-    g_ReduceVocatives.store(reduceVoc != 0);
+    char tempBuf[32] = { 0 };
+    char cHostBuf[128] = { 0 };
+    char cChatBuf[128] = { 0 };
+    char cModelsBuf[128] = { 0 };
 
-    std::string cleanKey   = SanitizeToken(keyBuf);
-    std::string cleanModel = SanitizeToken(modelBuf);
+    GetPrivateProfileStringA("Config", "Provider", "", provBuf, sizeof(provBuf), g_IniPath.c_str());
+    GetPrivateProfileStringA("Config", "ApiKey", g_ApiKey.c_str(), keyBuf, sizeof(keyBuf), g_IniPath.c_str());
+    GetPrivateProfileStringA("Config", "Model", "", modelBuf, sizeof(modelBuf), g_IniPath.c_str());
+    GetPrivateProfileStringA("Config", "Temperature", "0.25", tempBuf, sizeof(tempBuf), g_IniPath.c_str());
+    GetPrivateProfileStringA("Config", "CustomHost", "", cHostBuf, sizeof(cHostBuf), g_IniPath.c_str());
+    GetPrivateProfileStringA("Config", "CustomChatPath", "/v1/chat/completions", cChatBuf, sizeof(cChatBuf), g_IniPath.c_str());
+    GetPrivateProfileStringA("Config", "CustomModelsPath", "/v1/models", cModelsBuf, sizeof(cModelsBuf), g_IniPath.c_str());
+
+    g_ReduceVocatives.store(GetPrivateProfileIntA("Config", "ReduceVocatives", 1, g_IniPath.c_str()) != 0);
+    g_EchoResult.store(GetPrivateProfileIntA("Config", "EchoResult", 0, g_IniPath.c_str()) != 0);
+    g_SendOriginalOnFail.store(GetPrivateProfileIntA("Config", "SendOriginalOnFail", 0, g_IniPath.c_str()) != 0);
+
+    std::string cleanKey    = SanitizeToken(keyBuf);
+    std::string cleanModel  = SanitizeToken(modelBuf);
+    std::string cleanHost   = CleanHost(cHostBuf);
+    std::string cleanChat   = CleanPath(cChatBuf, "/v1/chat/completions");
+    std::string cleanModels = CleanPath(cModelsBuf, "/v1/models");
+    ApiProvider parsedProv  = ParseProviderName(provBuf, cleanKey);
+
+    float parsedTemp = 0.25f;
+    if (tempBuf[0] != '\0') {
+        float val = 0.25f;
+        if (sscanf_s(tempBuf, "%f", &val) == 1) {
+            parsedTemp = std::clamp(val, 0.0f, 1.0f);
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
+        g_Provider = parsedProv;
         g_ApiKey = cleanKey;
         g_Model  = cleanModel;
+        g_CustomHost = cleanHost;
+        g_CustomChatPath = cleanChat;
+        g_CustomModelsPath = cleanModels;
+        g_Temperature = parsedTemp;
+
+        g_UiProviderIdx = (int)g_Provider;
+        g_UiTemp = g_Temperature;
         strncpy_s(g_ApiKeyBuf, g_ApiKey.c_str(), sizeof(g_ApiKeyBuf) - 1);
         strncpy_s(g_ModelBuf, g_Model.c_str(), sizeof(g_ModelBuf) - 1);
+        strncpy_s(g_CustomHostBuf, g_CustomHost.c_str(), sizeof(g_CustomHostBuf) - 1);
+        strncpy_s(g_CustomChatPathBuf, g_CustomChatPath.c_str(), sizeof(g_CustomChatPathBuf) - 1);
+        strncpy_s(g_CustomModelsPathBuf, g_CustomModelsPath.c_str(), sizeof(g_CustomModelsPathBuf) - 1);
     }
 
     g_Offsets.sendCmd  = ReadHexOffset("SendCmd",  g_Offsets.sendCmd);
@@ -448,6 +679,8 @@ void LoadConfig(DWORD* outSendChatOverride) {
     if (outSendChatOverride) {
         *outSendChatOverride = ReadHexOffset("SendChat", 0);
     }
+    WriteLog(std::string("Config loaded: Provider=") + GetProviderName(parsedProv) +
+             " Model=" + (cleanModel.empty() ? "(empty)" : cleanModel));
 }
 
 void DetectSampVersionAndMods() {
@@ -475,7 +708,7 @@ void DetectSampVersionAndMods() {
     WriteLog(msg);
 }
 
-// Cari & log seluruh target CALL di sekitar CInput::Send (diagnostik aman)
+// Cari & log seluruh target CALL di sekitar CInput::Send
 DWORD ResolveSendChatAddress(DWORD sendCmdAddr, DWORD overrideOffset, bool* outIsCdecl) {
     *outIsCdecl = false;
     if (overrideOffset != 0) {
@@ -505,10 +738,6 @@ DWORD ResolveSendChatAddress(DWORD sendCmdAddr, DWORD overrideOffset, bool* outI
         if (!SafeReadInt32(addr + 1, &rel)) continue;
         DWORD target = (DWORD)((intptr_t)(addr + 5) + rel);
         if (target != sendCmdAddr) continue;
-
-        char foundBuf[128];
-        snprintf(foundBuf, sizeof(foundBuf), "Found CALL CInput::Send at RVA 0x%lX", addr - g_SampBase);
-        WriteLog(foundBuf);
 
         DWORD scanBegin = (addr > codeStart + 0x120) ? (addr - 0x120) : codeStart;
         DWORD scanEnd   = (addr + 0x120 < codeStart + codeSize - 8) ? (addr + 0x120) : (codeStart + codeSize - 8);
@@ -568,13 +797,13 @@ DWORD ResolveSendChatAddress(DWORD sendCmdAddr, DWORD overrideOffset, bool* outI
     }
 
     char fbBuf[128];
-    snprintf(fbBuf, sizeof(fbBuf), "No SendChat caller candidate in 0x4000..0x9000, fallback RVA=0x%lX", g_Offsets.sendChat);
+    snprintf(fbBuf, sizeof(fbBuf), "Fallback SendChat RVA=0x%lX", g_Offsets.sendChat);
     WriteLog(fbBuf);
     return g_SampBase + g_Offsets.sendChat;
 }
 
 // ==========================================
-// SA-MP HELPERS
+// SA-MP HELPERS & OUTPUT SANITIZER
 // ==========================================
 void AddClientMessage(DWORD colorARGB, const char* text) {
     if (!g_SampBase || !text || text[0] == '\0') return;
@@ -632,14 +861,23 @@ std::string NormalizeForSamp(const std::string& input) {
     return out;
 }
 
-std::string SanitizeOutput(std::string s, size_t maxLen) {
+// Potong rapi di batas kata (tidak memotong kata di tengah) jika > maxLen
+std::string SmartTrimToLimit(std::string s, size_t maxLen) {
     s = StripThinkTags(s);
-    s = Trim(NormalizeForSamp(s));
+    s = CollapseSpaces(NormalizeForSamp(s));
     if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
         s = Trim(s.substr(1, s.size() - 2));
     }
     if (s.size() > maxLen) {
-        s.resize(maxLen);
+        size_t cut = s.rfind(' ', maxLen);
+        if (cut != std::string::npos && cut >= maxLen / 2) {
+            s.resize(cut);
+        } else {
+            s.resize(maxLen);
+        }
+        while (!s.empty() && (s.back() == ' ' || s.back() == ',' || s.back() == ';' || s.back() == '-' || s.back() == ':')) {
+            s.pop_back();
+        }
     }
     return s;
 }
@@ -666,81 +904,86 @@ void SetMode(TranslateStyle style, const char* source) {
 }
 
 // ==========================================
-// PROMPT ENGINEERING (SLANG-TO-SLANG + ANTI SPAM PANGGILAN)
+// PROMPT: MEANING-LOCK + SLANG-TO-SLANG + ANTI SPAM PANGGILAN
 // ==========================================
-std::string GetStylePrompt(TranslateStyle style, const char* rpPrefix, bool reduceVocatives, const std::vector<std::string>& recentBanned) {
+std::string GetStylePrompt(TranslateStyle style, const char* rpPrefix, bool reduceVocatives,
+                           const std::vector<std::string>& recentBanned, size_t maxLen) {
     std::string pfx = rpPrefix ? ToLowerSafe(Trim(rpPrefix)) : "";
 
     std::string prompt;
-    prompt += "You are a GTA SA-MP roleplay translator from Indonesian (including slang, abbreviations, regional/street terms, and mixed Indo-English) into natural English matching the assigned persona.\n";
-    prompt += "Indonesian slang & shorthand guide:\n";
-    prompt += "- Pronouns: gw/gua/gue/ane/w=I/me, lu/lo/elu/ente/u=you, doi=he/she/partner, org/org2=person/people.\n";
-    prompt += "- Shortcuts: ga/gak/gk/kagak/nggak/kaga=not, udh/udah/dah=already, blm/belom=not yet, yg=that, dgn/sm=with, dr=from, trs/trus=then, lg=currently/again, skrg=now, bsk=tomorrow, kmrn=yesterday, bgt/bngt/parah=very, aj/aja=just, doang/cma/cuma=only, ntar/tar=later, dpt=get, msh=still, gmn=how, knp=why, dmn=where, emg/emang=really, bkn=not, jgn=don't, krn/karna=because, tp/tapi=but, jd=so/become, bs=can, mw/mau=want, pny=have, liat=see, tau/tw=know, bikin=make, pake=use/wear, nyari=look for, mbl=car, mtr=motorcycle, tmn=friend, duit/fulus/cuan=money/cash.\n";
-    prompt += "- Slang/idioms: kuy/skuy/gas/gaskeun/hayu=let's go, mager=too lazy/drained, gabut=bored/idle, santuy/santai/selow/kalem=chill/relax, cabut/balik/cus=leave/head out, otw=on the way, nongki/nongkrong=hang out, mampir=drop by, kicep=quiet/stunned, kepo=nosy, baper=taking it personally, sotoy=know-it-all, songong/tengil/belagu=cocky/arrogant, bacot/cerewet/ngoceh=running your mouth/talking too much, ribut/gelud=fight/altercation, begal/palak/malak=rob/jack/extort, nyenggol=bump/mess with, cepu=snitch, bucin=obsessed, gacor=on fire/running great, boncos/bokek/kere/tipis=broke/short on cash, caper=attention-seeking, julid=hating/gossiping, halu=delusional, gaje=nonsense, gercep=move fast, ambyar/ancur=messed up/ruined, mantap/mantul/gokil=solid/awesome, yoi/sip/siap/aman=alright/got it, anjir/njir/anjay/buset=damn/whoa (tone cue), wkwk/wk=laugh.\n";
-    prompt += "- Particles (nih, tuh, deh, dong, sih, lah, kek, mah, kan, ya): reflect their attitude naturally; never translate them literally.\n";
-    prompt += "- Preserve proper nouns, character names, IDs, street/place names, vehicle models, and $ amounts accurately.\n";
-    prompt += "- Translate slang meaning into the matching English slang/register below — never translate literally.\n";
-    prompt += "- If input is already English, rewrite it smoothly to match the assigned slang/register.\n";
+    prompt += "You are a precise GTA SA-MP roleplay translator converting Indonesian (including slang, abbreviations, and mixed Indo-English) into natural English matching the assigned persona.\n";
+    prompt += "CORE FIDELITY RULES (HIGHEST PRIORITY):\n";
+    prompt += "1. Keep the EXACT meaning, intent, subject (I/you/he/she/they/this guy), tense, negation, questions, intensity, and tone of the original message.\n";
+    prompt += "2. Do NOT add facts, excuses, reasons, greetings, or commentary that were not in the input. Do NOT drop any clause or detail.\n";
+    prompt += "3. Preserve proper nouns, character names, IDs, street/place names, vehicle names, weapons, and exact numbers/$ amounts verbatim.\n";
+    prompt += "4. Translate slang MEANING into equivalent-meaning English phrasing/slang for the assigned persona — never translate idioms literally.\n";
+    prompt += "5. If the input is already English, keep its exact meaning and adjust only the register/slang cleanly.\n\n";
+
+    prompt += "Indonesian slang & shorthand dictionary:\n";
+    prompt += "- Pronouns: gw/gua/gue/ane/w=I/me, lu/lo/elu/ente/u=you, doi=he/she/partner, org/org2=person/people, mrk=they.\n";
+    prompt += "- Shortcuts: ga/gak/gk/kagak/nggak/kaga=not, udh/udah/dah=already, blm/belom=not yet, yg=that, dgn/sm=with, dr=from, trs/trus=then, lg=currently/again, skrg=now, bsk=tomorrow, kmrn=yesterday, bgt/bngt/parah=very, aj/aja=just, doang/cma/cuma=only, ntar/tar=later, dpt=get, msh=still, gmn=how, knp=why, dmn=where, kpn=when, emg/emang=really, bkn=not, jgn=don't, krn/karna=because, tp/tapi=but, jd=so/become, bs=can, gbs/gabisa=can't, gtw/gatau=don't know, gpp/gapapa=no problem, mksh/makasih=thanks, mw/mau=want, pny=have, liat=see, tau/tw=know, bikin=make, pake=use/wear, nyari=look for, bntr/bentar=a moment, dl/dulu=first/for now, tlg/tolong=please/help.\n";
+    prompt += "- Daily/RP slang: kuy/skuy/gas/gaskeun/hayu=let's go/do it, mager=too lazy/unmotivated, gabut=bored, santuy/santai/selow/kalem=chill/relaxed, cabut/balik/cus=leave/head out, duluan=leave first/ahead, otw=on the way, nongki/nongkrong=hang out, mampir=drop by, kicep/ciut=quiet/intimidated, kepo=nosy, baper=taking it personally, sotoy=know-it-all, songong/tengil/belagu=cocky/arrogant, bacot/ngoceh/nyinyir=talking smack/running your mouth, ribut/gelud=fight/trouble, begal/palak/malak=rob/extort, nyenggol=bump/mess with, cepu/ember=snitch, gacor=running great/performing well, boncos/bokek/kere=broke, tipis=running low/thin, gercep=act fast, ambyar/ancur=messed up/ruined, mantap/gokil=awesome/solid, yoi/sip/siap/aman=alright/all clear/safe, boong/php=lie/false hope, modif=mod/customize, benerin=fix/repair, nabrak=crash into, ngumpet/sembunyi=hide, kabur=run away/flee, capek/pegal=tired, ngantuk=sleepy, laper=hungry, duit/fulus/cuan/receh=money/cash, mbl=car, mtr=motorcycle, tmn=friend, anjir/njir/anjay/buset=damn/whoa (keep same emotion level), wkwk/wk=laugh (haha/heh in casual, omit in formal).\n";
+    prompt += "- Particles (nih, tuh, deh, dong, sih, lah, kek, mah, kan, ya): express attitude/emphasis naturally, never translate literally.\n\n";
 
     switch (style) {
         case TranslateStyle::GANGSTER:
-            prompt += "Persona: Los Santos / South Central West Coast street gangster.\n";
-            prompt += "Use authentic street verbs, rhythm, and contractions instead of nicknames: ain't, finna, tryna, boutta, lowkey, deadass, trippin', buggin', wildin', slide, bounce, dip, pull up, posted up, whip, bread/paper/stack, static/beef, yappin', runnin' your mouth, frontin', no cap, snitch, 12/feds, bet, word, straight up, beat.\n";
-            prompt += "Examples (notice how natural they sound with NO nickname spam):\n";
-            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"Haha chill, I'm finna dip early.\"\n";
-            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let's slide then, quit all that yappin'.\"\n";
-            prompt += "\"songong bgt nih org\" -> \"They really be trippin' for no reason.\"\n";
-            prompt += "\"mager bgt gw, duit jg lg tipis\" -> \"I'm too beat to move, and my bread lookin' thin.\"\n";
-            prompt += "\"jgn cepu lu nanti ribut\" -> \"Don't go snitchin', ain't tryna catch extra static.\"\n";
-            prompt += "\"otw nih tunggu bentar\" -> \"Boutta pull up, hold tight.\"\n";
+            prompt += "Persona: Grounded Los Santos / South Central West Coast street gangster.\n";
+            prompt += "Match slang naturally using realistic contractions and street phrasing (ain't, gonna, tryna, boutta, lowkey, trippin', cocky/outta pocket, dip/bounce, slide, pull up, posted up, whip, bread/cash, beef/static, runnin' your mouth, snitch, hold on, all good). Do NOT force meme clichés into every sentence.\n";
+            prompt += "Accurate examples:\n";
+            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"Haha take it easy, I'm boutta dip first.\"\n";
+            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let's slide then, stop just runnin' your mouth.\"\n";
+            prompt += "\"songong bgt nih org\" -> \"This guy real cocky, actin' outta pocket.\"\n";
+            prompt += "\"mager bgt gw, duit jg lg tipis\" -> \"I'm too lazy to move, and my bread's lookin' thin too.\"\n";
+            prompt += "\"jgn cepu lu nanti ribut\" -> \"Don't snitch or it's gonna turn into beef.\"\n";
+            prompt += "\"otw nih tunggu bentar\" -> \"Boutta pull up, hold on a sec.\"\n";
             break;
 
         case TranslateStyle::FORMAL:
-            prompt += "Persona: Polite, articulate, formal English.\n";
-            prompt += "Convert all Indonesian slang into respectful, standard phrasing. NO slang, NO casual fillers, omit 'wkwk' or soften politely.\n";
-            prompt += "Examples:\n";
-            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"No worries at all. I will take my leave now.\"\n";
-            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let us proceed instead of merely talking about it.\"\n";
-            prompt += "\"songong bgt nih org\" -> \"That person is acting rather arrogant.\"\n";
-            prompt += "\"mager bgt gw, duit jg lg tipis\" -> \"I am quite fatigued, and my finances are tight right now.\"\n";
-            prompt += "\"ntar aja gw kabarin lg\" -> \"I will update you shortly.\"\n";
-            prompt += "\"otw nih tunggu bentar\" -> \"I am on my way. Please hold on a moment.\"\n";
+            prompt += "Persona: Polite, clear, natural formal English.\n";
+            prompt += "Convert Indonesian slang accurately into respectful, standard phrasing with NO slang and NO casual fillers; omit 'wkwk'. Keep it natural and concise (not archaic).\n";
+            prompt += "Accurate examples:\n";
+            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"No worries, I will head out first.\"\n";
+            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let's proceed instead of just talking about it.\"\n";
+            prompt += "\"songong bgt nih org\" -> \"This person is being very arrogant.\"\n";
+            prompt += "\"mager bgt gw, duit jg lg tipis\" -> \"I'm feeling unmotivated to move, and my funds are low too.\"\n";
+            prompt += "\"jgn cepu lu nanti ribut\" -> \"Don't report this or it will cause a fight.\"\n";
+            prompt += "\"otw nih tunggu bentar\" -> \"I'm on my way now, please wait a moment.\"\n";
             break;
 
         case TranslateStyle::BIKER:
-            prompt += "Persona: Rugged outlaw motorcycle club (MC) biker.\n";
-            prompt += "Express biker vibe through gritty phrasing and road slang instead of repeating titles: ain't, gonna, fixin' to, hell, damn, hittin' the road, roll out, iron/sled/hog/scoot (bike), cage (car), blacktop, beat as hell, tore up, turnin' wrenches, flappin' your gums, shootin' the breeze, posted up, reckon, flat broke, scratch/green, scrap, fair enough, right on, no skin off my back.\n";
-            prompt += "Examples:\n";
-            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"Heh take it easy, I'm hittin' the road early.\"\n";
-            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let's roll out then, quit flappin' your gums.\"\n";
+            prompt += "Persona: Grounded American motorcycle club (MC) biker.\n";
+            prompt += "Use gritty road/blue-collar phrasing naturally (ain't, gonna, hell, damn, roll out, hit the road, rollin' in, iron/bike, cage/car, scratch/cash, scrap, flappin' your gums, tore up, posted up, sit tight, take it easy, fair enough). Keep meaning exact; do NOT force 'hell' or 'damn' unless the tone warrants it.\n";
+            prompt += "Accurate examples:\n";
+            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"Heh take it easy, I'm rollin' out first.\"\n";
+            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let's roll then, quit just flappin' your gums.\"\n";
+            prompt += "\"songong bgt nih org\" -> \"This guy's real cocky.\"\n";
             prompt += "\"motor gw rusak parah nih\" -> \"My iron's tore up real bad.\"\n";
-            prompt += "\"mager bgt gw, duit jg lg tipis\" -> \"Beat as hell right now, and scratch is runnin' dry.\"\n";
-            prompt += "\"nongki dmn nih ntar malem?\" -> \"Where we posted up tonight?\"\n";
-            prompt += "\"otw nih tunggu bentar\" -> \"Rollin' your way now, sit tight.\"\n";
+            prompt += "\"mager bgt gw, duit jg lg tipis\" -> \"Too lazy to move right now, and my scratch is runnin' thin too.\"\n";
+            prompt += "\"otw nih tunggu bentar\" -> \"Rollin' your way now, hold tight a sec.\"\n";
             break;
 
         case TranslateStyle::FACTION:
-            prompt += "Persona: Disciplined, concise official/tactical English for LEO, EMS, or government faction roleplay.\n";
-            prompt += "Convert slang into calm, clear, professional wording (en route, stand by, acknowledged, understood, negative, altercation, disturbance, individual, uncooperative, signing off, resume, fatigued, limited funds). NO street slang and NO 'wkwk'. Vary acknowledgments naturally instead of repeating 'copy' every line.\n";
-            prompt += "Examples:\n";
-            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"Understood, no issue. I am heading out early.\"\n";
-            prompt += "\"otw lokasi bre, aman\" -> \"En route to the location now.\"\n";
-            prompt += "\"ada yg ribut di deket sini\" -> \"There is a disturbance occurring nearby.\"\n";
-            prompt += "\"songong bgt nih org\" -> \"This individual is being uncooperative and disrespectful.\"\n";
-            prompt += "\"cabut dulu gw, lanjut besok\" -> \"Signing off for now. We will resume tomorrow.\"\n";
-            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let us execute now and avoid unnecessary talk.\"\n";
+            prompt += "Persona: Disciplined, calm, realistic official English for LEO, EMS, or government faction RP.\n";
+            prompt += "Convert slang cleanly into concise professional phrasing (en route, stand by, understood, negative, altercation, disturbance, disrespectful, uncooperative, funds, energy, heading out, proceed). NO street slang and NO 'wkwk'. Keep it natural, not robotic.\n";
+            prompt += "Accurate examples:\n";
+            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"No problem, I'm heading out first.\"\n";
+            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let's move out and stop stalling.\"\n";
+            prompt += "\"songong bgt nih org\" -> \"This individual is being very disrespectful.\"\n";
+            prompt += "\"mager bgt gw, duit jg lg tipis\" -> \"I'm low on energy, and my funds are running low too.\"\n";
+            prompt += "\"jgn cepu lu nanti ribut\" -> \"Don't leak this or there will be an altercation.\"\n";
+            prompt += "\"otw nih tunggu bentar\" -> \"En route now, please stand by.\"\n";
             break;
 
         default:
-            prompt += "Persona: Natural everyday English matching the casual/neutral level of the input.\n";
+            prompt += "Persona: Natural everyday English preserving exact meaning and casual/neutral level.\n";
             break;
     }
 
     if (reduceVocatives) {
-        prompt += "STRICT VOCATIVE RULE: Do NOT spam or inject forms of address/nicknames such as homie, dawg, fool, ese, cuz, bro, bruh, brother, fam, man, dude, pal, buddy, boss, chief, sir, ma'am, partner, officer, or starting fillers like 'Yo,'.\n";
-        prompt += "Casual Indonesian address words (bre, bro, ngab, cuy, coy, bang, lur, pak, bos) are usually just filler — DROP them by default and let tone/slang carry the vibe.\n";
+        prompt += "\nSTRICT VOCATIVE RULE: Do NOT inject or spam nicknames/forms of address such as homie, dawg, fool, ese, cuz, bro, bruh, brother, fam, man, dude, pal, buddy, boss, chief, sir, ma'am, partner, officer, or leading 'Yo,'.\n";
+        prompt += "Indonesian casual address words (bre, bro, ngab, cuy, coy, bang, lur, pak, bos) are fillers — drop them unless pointing to a specific third person.\n";
         if (!recentBanned.empty()) {
-            prompt += "Do NOT use ANY of these recently used words in this reply: ";
+            prompt += "Banned in this line (recently used): ";
             for (size_t i = 0; i < recentBanned.size(); ++i) {
                 if (i > 0) prompt += ", ";
                 prompt += recentBanned[i];
@@ -750,19 +993,20 @@ std::string GetStylePrompt(TranslateStyle style, const char* rpPrefix, bool redu
     }
 
     if (pfx == "/me") {
-        prompt += "Format: GTA RP /me action. Start directly with a lowercase 3rd-person present verb (e.g., 'grabs...', 'leans...', 'checks...'). No first-person 'I', no greetings/vocatives, subtle matching tone in word choice only, and DO NOT include '/me' in output.\n";
+        prompt += "\nFormat: GTA RP /me action. Start directly with a lowercase 3rd-person present verb (e.g., 'grabs...', 'checks...', 'pulls...'). Preserve EVERY action/object/target from the input. No first-person 'I', no greetings/vocatives, and DO NOT include '/me' in output.\n";
     } else if (pfx == "/do") {
-        prompt += "Format: GTA RP /do scene/condition description. Clear 3rd-person English describing visible state or result. No spoken slang fillers or vocatives, and DO NOT include '/do' in output.\n";
+        prompt += "\nFormat: GTA RP /do scene or condition description. Clear 3rd-person English describing the exact visible state/result from input. No spoken slang fillers or vocatives, and DO NOT include '/do' in output.\n";
     } else {
-        prompt += "Format: Direct in-character spoken dialogue.\n";
+        prompt += "\nFormat: Direct in-character spoken dialogue.\n";
     }
 
-    prompt += "Constraint: Max 110 characters. Output ONLY the final translated text without quotes, notes, or explanations.";
+    prompt += "Output constraint: Maximum " + std::to_string(maxLen) +
+              " characters so it is never truncated. Output ONLY the final translated line with no quotes, labels, or explanations.";
     return prompt;
 }
 
 // ==========================================
-// JSON & GROQ API (WINHTTP + TLS 1.2/1.3)
+// JSON & HTTP CLIENT (MULTI-PROVIDER OPENAI-COMPAT)
 // ==========================================
 std::string EscapeJson(const std::string& s) {
     std::ostringstream o;
@@ -791,7 +1035,8 @@ int HexVal(char c) {
     return -1;
 }
 
-std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, const char* key, size_t* outEndPos = nullptr) {
+std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, const char* key, size_t* outEndPos = nullptr, int depth = 0) {
+    if (depth > 2) return "";
     std::string pattern = std::string("\"") + key + "\"";
     size_t pos = json.find(pattern, startPos);
     if (pos == std::string::npos) return "";
@@ -799,7 +1044,17 @@ std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, con
     if (pos == std::string::npos) return "";
     pos++;
     while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) pos++;
-    if (pos >= json.size() || json[pos] != '"') return "";
+    if (pos >= json.size()) return "";
+
+    if (json[pos] == '[') {
+        size_t closeBracket = json.find(']', pos);
+        if (closeBracket == std::string::npos) return "";
+        size_t textKey = json.find("\"text\"", pos);
+        if (textKey == std::string::npos || textKey > closeBracket) return "";
+        return ExtractJsonStringAfter(json, textKey, "text", outEndPos, depth + 1);
+    }
+
+    if (json[pos] != '"') return "";
     pos++;
 
     std::string out;
@@ -841,13 +1096,18 @@ std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, con
     return out;
 }
 
-bool PerformGroqHttp(const wchar_t* method, const wchar_t* path, const std::string& apiKey,
-                     const std::string& body, DWORD* outStatus, DWORD* outErr, std::string* outResponse) {
+bool PerformApiHttp(const ProviderEndpoint& ep, const wchar_t* method, const std::string& path,
+                    const std::string& body, DWORD* outStatus, DWORD* outErr, std::string* outResponse) {
     *outStatus = 0;
     *outErr = 0;
     outResponse->clear();
 
-    HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 SAMPAutoTranslate/2.3",
+    if (ep.host.empty()) {
+        *outErr = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+
+    HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 SAMPAutoTranslate/2.4",
                                      WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME,
                                      WINHTTP_NO_PROXY_BYPASS, 0);
@@ -858,12 +1118,14 @@ bool PerformGroqHttp(const wchar_t* method, const wchar_t* path, const std::stri
         protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
     }
-    WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 8000);
+    WinHttpSetTimeouts(hSession, 6000, 6000, 6000, 12000);
 
-    HINTERNET hConnect = WinHttpConnect(hSession, L"api.groq.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    std::wstring wHost = ToWide(ep.host);
+    HINTERNET hConnect = WinHttpConnect(hSession, wHost.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConnect) { *outErr = GetLastError(); WinHttpCloseHandle(hSession); return false; }
 
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, method, path, nullptr, WINHTTP_NO_REFERER,
+    std::wstring wPath = ToWide(path);
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, method, wPath.c_str(), nullptr, WINHTTP_NO_REFERER,
                                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     if (!hRequest) {
         *outErr = GetLastError();
@@ -872,7 +1134,7 @@ bool PerformGroqHttp(const wchar_t* method, const wchar_t* path, const std::stri
         return false;
     }
 
-    std::wstring wKey(apiKey.begin(), apiKey.end());
+    std::wstring wKey = ToWide(ep.apiKey);
     std::wstring headers = body.empty()
         ? (L"Accept: application/json\r\nAuthorization: Bearer " + wKey + L"\r\n")
         : (L"Content-Type: application/json\r\nAccept: application/json\r\nAuthorization: Bearer " + wKey + L"\r\n");
@@ -917,6 +1179,11 @@ std::vector<std::string> ParseModelIds(const std::string& json) {
         if (nextPos == 0 || id.empty()) break;
         searchPos = nextPos;
 
+        // Gemini OpenAI-compat kadang mengembalikan "models/..."
+        if (id.rfind("models/", 0) == 0) {
+            id = id.substr(7);
+        }
+
         std::string lower = ToLowerSafe(id);
         if (lower == "list" || lower == "model") continue;
         if (std::find(primary.begin(), primary.end(), id) != primary.end() ||
@@ -926,7 +1193,17 @@ std::vector<std::string> ParseModelIds(const std::string& json) {
                         lower.find("tts") != std::string::npos ||
                         lower.find("orpheus") != std::string::npos ||
                         lower.find("playai") != std::string::npos ||
-                        lower.find("guard") != std::string::npos);
+                        lower.find("guard") != std::string::npos ||
+                        lower.find("embedding") != std::string::npos ||
+                        lower.find("imagen") != std::string::npos ||
+                        lower.find("veo") != std::string::npos ||
+                        lower.find("dall-e") != std::string::npos ||
+                        lower.find("moderation") != std::string::npos ||
+                        lower.find("transcribe") != std::string::npos ||
+                        lower.find("realtime") != std::string::npos ||
+                        lower.find("audio") != std::string::npos ||
+                        lower.find("sora") != std::string::npos ||
+                        lower.find("aqa") != std::string::npos);
         if (nonChat) other.push_back(id);
         else primary.push_back(id);
     }
@@ -937,33 +1214,37 @@ std::vector<std::string> ParseModelIds(const std::string& json) {
     return primary;
 }
 
-void FetchGroqModelsAsync(const std::string& apiKey) {
+void FetchModelsAsync(ProviderEndpoint ep) {
     if (g_FetchingModels.exchange(true)) return;
 
-    std::thread([apiKey]() {
+    std::thread([ep]() {
         struct Guard {
             ~Guard() { g_FetchingModels.store(false); }
         } guard;
 
         if (!g_Running.load()) return;
-        std::string cleanKey = SanitizeToken(apiKey);
-        if (cleanKey.empty() || cleanKey.find("MASUKKAN_API_KEY") != std::string::npos) {
-            SetLastStatus("Error: Isi API Key Groq dulu sebelum mengambil model.");
-            EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] Isi API Key Groq dulu sebelum ambil model.");
+        if (ep.apiKey.empty() || ep.apiKey.find("MASUKKAN_API_KEY") != std::string::npos) {
+            SetLastStatus("Error: Isi API Key dulu sebelum mengambil daftar model.");
+            EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] Isi API Key dulu sebelum ambil model.");
+            return;
+        }
+        if (ep.host.empty()) {
+            SetLastStatus("Error: Host API kosong (cek pengaturan Custom).");
             return;
         }
 
         DWORD statusCode = 0, lastErr = 0;
         std::string response;
-        PerformGroqHttp(L"GET", L"/openai/v1/models", cleanKey, "", &statusCode, &lastErr, &response);
+        PerformApiHttp(ep, L"GET", ep.modelsPath, "", &statusCode, &lastErr, &response);
 
         if (statusCode != 200) {
             std::string apiErr = ExtractJsonStringAfter(response, 0, "message");
             char errLog[320];
             if (statusCode == 0) {
-                snprintf(errLog, sizeof(errLog), "Ambil model gagal (winhttp err=%lu).", lastErr);
+                snprintf(errLog, sizeof(errLog), "%s /models gagal (winhttp err=%lu).", ep.name.c_str(), lastErr);
             } else {
-                snprintf(errLog, sizeof(errLog), "Groq /models HTTP %lu: %s", statusCode, apiErr.empty() ? "unknown" : apiErr.c_str());
+                snprintf(errLog, sizeof(errLog), "%s /models HTTP %lu: %s", ep.name.c_str(), statusCode,
+                         apiErr.empty() ? "unknown" : apiErr.c_str());
             }
             WriteLog(errLog);
             SetLastStatus(errLog);
@@ -973,9 +1254,9 @@ void FetchGroqModelsAsync(const std::string& apiKey) {
 
         std::vector<std::string> models = ParseModelIds(response);
         if (models.empty()) {
-            WriteLog("Groq /models HTTP 200 tetapi daftar model kosong.");
+            WriteLog(ep.name + " /models HTTP 200 tetapi daftar model kosong.");
             SetLastStatus("Tidak ada model ditemukan untuk API key ini.");
-            EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] Daftar model Groq kosong untuk API key ini.");
+            EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] Daftar model kosong untuk API key ini.");
             return;
         }
 
@@ -984,81 +1265,83 @@ void FetchGroqModelsAsync(const std::string& apiKey) {
             if (i > 0) joined += ", ";
             joined += models[i];
         }
-        WriteLog("Groq models (" + std::to_string(models.size()) + "): " + joined);
+        WriteLog(ep.name + " models (" + std::to_string(models.size()) + "): " + joined);
 
         {
             std::lock_guard<std::mutex> lock(g_ConfigMutex);
             g_FetchedModels = models;
-            g_LastStatus = "Ditemukan " + std::to_string(models.size()) + " model! Pilih di dropdown lalu klik Simpan.";
+            g_LastStatus = ep.name + ": ditemukan " + std::to_string(models.size()) + " model! Pilih lalu klik Simpan.";
         }
-        EnqueueLocalMsg(0xFF00FF00, "[ATranslate] Berhasil ambil " + std::to_string(models.size()) + " model dari Groq. Pilih di /tmenu!");
+        EnqueueLocalMsg(0xFF00FF00, "[ATranslate] " + ep.name + ": berhasil ambil " + std::to_string(models.size()) + " model. Pilih di /tmenu!");
     }).detach();
 }
 
-std::string TranslateText(const std::string& input, TranslateStyle style, size_t maxLen, bool* outSuccess = nullptr, const char* rpPrefix = "") {
+std::string TranslateWithEndpoint(const ProviderEndpoint& ep, const std::string& input, TranslateStyle style,
+                                  size_t maxLen, bool* outSuccess, const char* rpPrefix = "") {
     if (outSuccess) *outSuccess = false;
     if (style == TranslateStyle::OFF || input.empty()) return input;
 
-    std::string apiKey, model;
-    {
-        std::lock_guard<std::mutex> lock(g_ConfigMutex);
-        apiKey = g_ApiKey;
-        model  = g_Model;
+    if (ep.apiKey.empty() || ep.apiKey.find("MASUKKAN_API_KEY") != std::string::npos) {
+        SetLastStatus("Error: API Key belum diisi.");
+        EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] API Key " + ep.name + " belum diisi! Atur di /tmenu lalu klik Simpan.");
+        return "";
     }
-
-    if (apiKey.empty() || apiKey.find("MASUKKAN_API_KEY") != std::string::npos) {
-        SetLastStatus("Error: API Key Groq belum diisi.");
-        EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] API Key Groq belum diisi! Atur di /tmenu lalu klik Simpan.");
-        return SanitizeOutput(input, maxLen);
-    }
-
-    if (model.empty()) {
-        SetLastStatus("Error: Model belum dipilih. Klik 'Ambil Daftar Model dari Groq'.");
+    if (ep.model.empty()) {
+        SetLastStatus("Error: Model belum dipilih. Klik 'Ambil Daftar Model'.");
         EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] Model belum dipilih! Klik Ambil Daftar Model di /tmenu.");
-        return SanitizeOutput(input, maxLen);
+        return "";
+    }
+    if (ep.host.empty()) {
+        SetLastStatus("Error: Custom Host kosong.");
+        return "";
     }
 
     bool reduceVoc = g_ReduceVocatives.load();
     bool isRpCmd = (rpPrefix && rpPrefix[0] != '\0');
     std::vector<std::string> banned = (reduceVoc && !isRpCmd) ? GetRecentBannedVocatives() : std::vector<std::string>();
 
-    std::string sysPrompt = GetStylePrompt(style, rpPrefix, reduceVoc, banned);
-    std::string body = R"({"model":")" + EscapeJson(model) +
+    std::string sysPrompt = GetStylePrompt(style, rpPrefix, reduceVoc, banned, maxLen);
+    char tempBuf[16];
+    snprintf(tempBuf, sizeof(tempBuf), "%.2f", std::clamp(ep.temperature, 0.0f, 1.0f));
+
+    std::string body = R"({"model":")" + EscapeJson(ep.model) +
         R"(","messages":[{"role":"system","content":")" + EscapeJson(sysPrompt) +
         R"("},{"role":"user","content":")" + EscapeJson(input) +
-        R"("}],"temperature":0.5,"max_tokens":120})";
+        R"("}],"temperature":)" + tempBuf + R"(,"max_tokens":400})";
 
     DWORD statusCode = 0, lastErr = 0;
     std::string response;
-    PerformGroqHttp(L"POST", L"/openai/v1/chat/completions", apiKey, body, &statusCode, &lastErr, &response);
+    PerformApiHttp(ep, L"POST", ep.chatPath, body, &statusCode, &lastErr, &response);
 
     if (statusCode != 200) {
         std::string apiErr = ExtractJsonStringAfter(response, 0, "message");
-        if (apiErr.empty() && !response.empty()) apiErr = SanitizeOutput(response, 100);
+        if (apiErr.empty() && !response.empty()) apiErr = SmartTrimToLimit(response, 100);
         char errLog[320];
         if (statusCode == 0) {
-            snprintf(errLog, sizeof(errLog), "HTTP gagal (winhttp err=%lu) cek koneksi/firewall/TLS.", lastErr);
+            snprintf(errLog, sizeof(errLog), "%s HTTP gagal (winhttp err=%lu) cek koneksi/firewall/TLS.", ep.name.c_str(), lastErr);
         } else {
-            snprintf(errLog, sizeof(errLog), "Groq HTTP %lu: %s", statusCode, apiErr.empty() ? "unknown error" : apiErr.c_str());
+            snprintf(errLog, sizeof(errLog), "%s HTTP %lu: %s", ep.name.c_str(), statusCode,
+                     apiErr.empty() ? "unknown error" : apiErr.c_str());
         }
         WriteLog(errLog);
         SetLastStatus(errLog);
-        std::string chatErr = "[ATranslate] ";
-        chatErr += errLog;
+        std::string chatErr = std::string("[ATranslate] ") + errLog;
         if (chatErr.size() > 135) chatErr.resize(135);
         EnqueueLocalMsg(0xFFFF5555, chatErr);
-        return SanitizeOutput(input, maxLen);
+        return "";
     }
 
     size_t choicesPos = response.find("\"choices\"");
     size_t msgPos = (choicesPos != std::string::npos) ? response.find("\"message\"", choicesPos) : std::string::npos;
     if (msgPos == std::string::npos) {
-        WriteLog("Groq HTTP 200 tapi choices/message tidak ditemukan: " + response.substr(0, 200));
-        SetLastStatus("Error: Format JSON Groq tidak sesuai.");
-        return SanitizeOutput(input, maxLen);
+        WriteLog(ep.name + " HTTP 200 tapi choices/message tidak ditemukan: " + response.substr(0, 200));
+        SetLastStatus("Error: Format JSON API tidak sesuai.");
+        return "";
     }
 
-    std::string translated = SanitizeOutput(ExtractJsonStringAfter(response, msgPos, "content"), maxLen);
+    std::string rawContent = ExtractJsonStringAfter(response, msgPos, "content");
+    std::string translated = SmartTrimToLimit(rawContent, maxLen);
+
     if (isRpCmd) {
         std::string pfxLower = ToLowerSafe(Trim(rpPrefix));
         std::string transLower = ToLowerSafe(translated);
@@ -1068,22 +1351,79 @@ std::string TranslateText(const std::string& input, TranslateStyle style, size_t
     }
 
     if (translated.empty()) {
-        WriteLog("Groq HTTP 200 tapi content kosong.");
-        SetLastStatus("Error: Hasil translate kosong.");
-        return SanitizeOutput(input, maxLen);
-    }
-
-    if (!isRpCmd) {
-        RecordRecentOutput(translated);
+        WriteLog(ep.name + " HTTP 200 tapi content kosong.");
+        SetLastStatus("Error: Hasil translate kosong (coba ganti model).");
+        return "";
     }
 
     if (outSuccess) *outSuccess = true;
-    SetLastStatus("OK: " + translated);
+    SetLastStatus("Terkirim (" + ep.name + "): " + translated);
     return translated;
 }
 
 // ==========================================
-// HOOKS: SENDCHAT (THISCALL & CDECL) & SENDCOMMAND
+// SEQUENTIAL WORKER QUEUE (URUT & KONSISTEN)
+// ==========================================
+void EnqueueTranslateJob(TranslateJob job) {
+    {
+        std::lock_guard<std::mutex> lock(g_JobMutex);
+        g_JobQueue.push(std::move(job));
+    }
+    g_JobCv.notify_one();
+}
+
+void TranslateWorkerLoop() {
+    while (g_Running.load()) {
+        TranslateJob job;
+        {
+            std::unique_lock<std::mutex> lock(g_JobMutex);
+            g_JobCv.wait(lock, []() { return !g_JobQueue.empty() || !g_Running.load(); });
+            if (!g_Running.load()) break;
+            job = std::move(g_JobQueue.front());
+            g_JobQueue.pop();
+        }
+
+        ProviderEndpoint ep = SnapshotConfig();
+        bool ok = false;
+        std::string translated = TranslateWithEndpoint(ep, job.origText, job.style, job.maxLen, &ok, job.prefix.c_str());
+
+        if (job.isTest) {
+            if (ok) {
+                WriteLog("[TEST OK] " + job.origText + " -> " + translated);
+                EnqueueLocalMsg(0xFF00FF00, "[ATranslate TES " + ep.name + " - " + GetStyleName(job.style) + "] " + translated);
+            }
+            continue;
+        }
+
+        if (ok) {
+            if (!job.isCommand) RecordRecentOutput(translated);
+            std::string finalOut = job.prefix + translated;
+            WriteLog(std::string(job.isCommand ? "[CMD OUT SENT] " : "[CHAT OUT SENT] ") + finalOut);
+            {
+                std::lock_guard<std::mutex> lock(g_QueueMutex);
+                g_SendQueue.push({ job.isCommand ? ActionType::SEND_CMD : ActionType::SEND_CHAT,
+                                   job.isCdecl ? nullptr : job.chatThisPtr, 0, finalOut });
+            }
+            if (g_EchoResult.load()) {
+                EnqueueLocalMsg(0xFFBBDDFF, "[ATranslate ->] " + finalOut);
+            }
+        } else {
+            if (g_SendOriginalOnFail.load()) {
+                std::string fallbackOut = job.prefix + SmartTrimToLimit(job.origText, job.maxLen);
+                WriteLog("[FAIL FALLBACK SENT] " + fallbackOut);
+                std::lock_guard<std::mutex> lock(g_QueueMutex);
+                g_SendQueue.push({ job.isCommand ? ActionType::SEND_CMD : ActionType::SEND_CHAT,
+                                   job.isCdecl ? nullptr : job.chatThisPtr, 0, fallbackOut });
+            } else {
+                WriteLog("[FAIL BLOCKED] Pesan ditahan agar teks asli tidak bocor.");
+                EnqueueLocalMsg(0xFFFF8800, "[ATranslate] Translate gagal — pesan ditahan (cek Status di /tmenu).");
+            }
+        }
+    }
+}
+
+// ==========================================
+// HOOKS: SENDCHAT & SENDCOMMAND
 // ==========================================
 void HandleChatIntercept(void* thisPtr, bool isCdecl, const char* szText) {
     char safeBuf[256];
@@ -1097,14 +1437,7 @@ void HandleChatIntercept(void* thisPtr, bool isCdecl, const char* szText) {
     if (style != TranslateStyle::OFF && safeBuf[0] != '/') {
         std::string orig(safeBuf);
         WriteLog("[CHAT IN] " + orig);
-        std::thread([thisPtr, isCdecl, orig, style]() {
-            if (!g_Running.load()) return;
-            bool ok = false;
-            std::string translated = TranslateText(orig, style, 120, &ok);
-            WriteLog(std::string(ok ? "[CHAT OUT OK] " : "[CHAT OUT FALLBACK] ") + translated);
-            std::lock_guard<std::mutex> lock(g_QueueMutex);
-            g_SendQueue.push({ ActionType::SEND_CHAT, isCdecl ? nullptr : thisPtr, 0, translated });
-        }).detach();
+        EnqueueTranslateJob({ false, false, isCdecl, thisPtr, "", orig, style, 124 });
         return;
     }
 
@@ -1157,14 +1490,7 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
         std::string message = Trim(trimmed.substr(4));
         if (!message.empty()) {
             WriteLog("[CMD IN] " + prefix + message);
-            std::thread([prefix, message, style]() {
-                if (!g_Running.load()) return;
-                bool ok = false;
-                std::string translated = TranslateText(message, style, 114, &ok, prefix.c_str());
-                WriteLog(std::string(ok ? "[CMD OUT OK] " : "[CMD OUT FALLBACK] ") + prefix + translated);
-                std::lock_guard<std::mutex> lock(g_QueueMutex);
-                g_SendQueue.push({ ActionType::SEND_CMD, nullptr, 0, prefix + translated });
-            }).detach();
+            EnqueueTranslateJob({ true, false, false, nullptr, prefix, message, style, 118 });
             return;
         }
     }
@@ -1173,7 +1499,7 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
 }
 
 // ==========================================
-// CURSOR HOOKS (FIX KURSOR MACET DI /tmenu)
+// CURSOR & WNDPROC HOOKS
 // ==========================================
 BOOL WINAPI Hook_SetCursorPos(int X, int Y) {
     if (g_Running.load() && g_MenuOpen.load()) return TRUE;
@@ -1185,9 +1511,6 @@ BOOL WINAPI Hook_ClipCursor(const RECT* lpRect) {
     return oClipCursor ? oClipCursor(lpRect) : FALSE;
 }
 
-// ==========================================
-// WNDPROC (AMAN UNTUK ADDON 2.6 & CODSMP)
-// ==========================================
 LRESULT CallOrigWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     return g_IsUnicodeWnd
         ? CallWindowProcW(oWndProc, hWnd, uMsg, wParam, lParam)
@@ -1251,6 +1574,23 @@ void FlushSendQueue() {
     }
 }
 
+void ApplyUiConfigToRuntime() {
+    std::lock_guard<std::mutex> lock(g_ConfigMutex);
+    g_Provider = (ApiProvider)std::clamp(g_UiProviderIdx, 0, 5);
+    g_ApiKey = SanitizeToken(g_ApiKeyBuf);
+    g_Model  = SanitizeToken(g_ModelBuf);
+    g_CustomHost = CleanHost(g_CustomHostBuf);
+    g_CustomChatPath = CleanPath(g_CustomChatPathBuf, "/v1/chat/completions");
+    g_CustomModelsPath = CleanPath(g_CustomModelsPathBuf, "/v1/models");
+    g_Temperature = std::clamp(g_UiTemp, 0.0f, 1.0f);
+
+    strncpy_s(g_ApiKeyBuf, g_ApiKey.c_str(), sizeof(g_ApiKeyBuf) - 1);
+    strncpy_s(g_ModelBuf, g_Model.c_str(), sizeof(g_ModelBuf) - 1);
+    strncpy_s(g_CustomHostBuf, g_CustomHost.c_str(), sizeof(g_CustomHostBuf) - 1);
+    strncpy_s(g_CustomChatPathBuf, g_CustomChatPath.c_str(), sizeof(g_CustomChatPathBuf) - 1);
+    strncpy_s(g_CustomModelsPathBuf, g_CustomModelsPath.c_str(), sizeof(g_CustomModelsPathBuf) - 1);
+}
+
 void RenderTranslateMenu() {
     std::vector<std::string> modelsCopy;
     std::string statusCopy;
@@ -1260,9 +1600,13 @@ void RenderTranslateMenu() {
         statusCopy = g_LastStatus;
     }
 
+    static const char* kProviderItems[] = {
+        "Gemini (OpenAI-compat)", "OpenAI", "Groq", "OpenRouter", "Mistral", "Custom"
+    };
+
     bool open = true;
-    ImGui::SetNextWindowSize(ImVec2(400, 505), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Auto-Translate v2.3 (/tmenu)", &open, ImGuiWindowFlags_NoCollapse)) {
+    ImGui::SetNextWindowSize(ImVec2(430, 595), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Auto-Translate v2.4 (/tmenu)", &open, ImGuiWindowFlags_NoCollapse)) {
         TranslateStyle cur = g_CurrentStyle.load();
         ImGui::Text("Mode Aktif : %s", GetStyleName(cur).c_str());
         ImGui::Text("SA-MP      : %s | CODSMP: %s | Addon: %s",
@@ -1271,33 +1615,63 @@ void RenderTranslateMenu() {
                     g_HasSampAddon ? "ON" : "NO");
         ImGui::Separator();
 
-        if (ImGui::Button("OFF", ImVec2(-1, 24)))      SetMode(TranslateStyle::OFF, "menu");
-        if (ImGui::Button("Gangster", ImVec2(-1, 24))) SetMode(TranslateStyle::GANGSTER, "menu");
-        if (ImGui::Button("Formal", ImVec2(-1, 24)))   SetMode(TranslateStyle::FORMAL, "menu");
-        if (ImGui::Button("Biker", ImVec2(-1, 24)))    SetMode(TranslateStyle::BIKER, "menu");
-        if (ImGui::Button("Faction", ImVec2(-1, 24)))  SetMode(TranslateStyle::FACTION, "menu");
+        if (ImGui::Button("OFF", ImVec2(-1, 23)))      SetMode(TranslateStyle::OFF, "menu");
+        if (ImGui::Button("Gangster", ImVec2(-1, 23))) SetMode(TranslateStyle::GANGSTER, "menu");
+        if (ImGui::Button("Formal", ImVec2(-1, 23)))   SetMode(TranslateStyle::FORMAL, "menu");
+        if (ImGui::Button("Biker", ImVec2(-1, 23)))    SetMode(TranslateStyle::BIKER, "menu");
+        if (ImGui::Button("Faction", ImVec2(-1, 23)))  SetMode(TranslateStyle::FACTION, "menu");
 
         bool reduceVoc = g_ReduceVocatives.load();
         if (ImGui::Checkbox("Minimalkan panggilan (anti homie/dawg)", &reduceVoc)) {
             g_ReduceVocatives.store(reduceVoc);
         }
+        bool echoRes = g_EchoResult.load();
+        if (ImGui::Checkbox("Echo hasil lokal di chat", &echoRes)) {
+            g_EchoResult.store(echoRes);
+        }
+        bool sendOrig = g_SendOriginalOnFail.load();
+        if (ImGui::Checkbox("Kirim teks asli jika API gagal", &sendOrig)) {
+            g_SendOriginalOnFail.store(sendOrig);
+        }
 
         ImGui::Separator();
-        ImGui::Text("Groq API Key:");
+        ImGui::Text("Provider AI:");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::Combo("##provider", &g_UiProviderIdx, kProviderItems, 6)) {
+            std::lock_guard<std::mutex> lock(g_ConfigMutex);
+            g_FetchedModels.clear();
+            g_LastStatus = std::string("Provider diubah ke ") + GetProviderName((ApiProvider)g_UiProviderIdx) +
+                           ". Isi API Key lalu Ambil Daftar Model.";
+        }
+
+        if (g_UiProviderIdx == (int)ApiProvider::CUSTOM) {
+            ImGui::Text("Custom Host (tanpa https://):");
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputText("##chost", g_CustomHostBuf, sizeof(g_CustomHostBuf));
+            ImGui::Text("Chat Path:");
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputText("##cchat", g_CustomChatPathBuf, sizeof(g_CustomChatPathBuf));
+            ImGui::Text("Models Path:");
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputText("##cmodels", g_CustomModelsPathBuf, sizeof(g_CustomModelsPathBuf));
+        }
+
+        ImGui::Text("API Key (%s):", GetProviderName((ApiProvider)g_UiProviderIdx));
         ImGuiInputTextFlags keyFlags = g_ShowKey ? 0 : ImGuiInputTextFlags_Password;
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##apikey", g_ApiKeyBuf, sizeof(g_ApiKeyBuf), keyFlags);
         ImGui::Checkbox("Tampilkan key", &g_ShowKey);
 
+        ImGui::Text("Temperature (rendah = makna lebih setia):");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::SliderFloat("##temp", &g_UiTemp, 0.0f, 1.0f, "%.2f");
+
         bool fetching = g_FetchingModels.load();
-        if (ImGui::Button(fetching ? "Mengambil model..." : "Ambil Daftar Model dari Groq", ImVec2(-1, 24)) && !fetching) {
-            std::string keyNow = SanitizeToken(g_ApiKeyBuf);
-            if (keyNow.empty()) {
-                std::lock_guard<std::mutex> lock(g_ConfigMutex);
-                keyNow = g_ApiKey;
-            }
-            SetLastStatus("Mengambil daftar model aktif dari Groq...");
-            FetchGroqModelsAsync(keyNow);
+        if (ImGui::Button(fetching ? "Mengambil model..." : "Ambil Daftar Model", ImVec2(-1, 24)) && !fetching) {
+            ApplyUiConfigToRuntime();
+            ProviderEndpoint ep = SnapshotConfig();
+            SetLastStatus("Mengambil daftar model aktif dari " + ep.name + "...");
+            FetchModelsAsync(ep);
         }
 
         if (!modelsCopy.empty()) {
@@ -1316,43 +1690,24 @@ void RenderTranslateMenu() {
             }
         }
 
-        ImGui::Text("Model Groq (manual / terpilih):");
+        ImGui::Text("Model (manual / terpilih):");
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##model", g_ModelBuf, sizeof(g_ModelBuf));
 
         if (ImGui::Button("Simpan ke AutoTranslate.ini", ImVec2(-1, 24))) {
-            std::string cleanKey   = SanitizeToken(g_ApiKeyBuf);
-            std::string cleanModel = SanitizeToken(g_ModelBuf);
-            {
-                std::lock_guard<std::mutex> lock(g_ConfigMutex);
-                g_ApiKey = cleanKey;
-                g_Model  = cleanModel;
-                strncpy_s(g_ApiKeyBuf, g_ApiKey.c_str(), sizeof(g_ApiKeyBuf) - 1);
-                strncpy_s(g_ModelBuf, g_Model.c_str(), sizeof(g_ModelBuf) - 1);
-            }
+            ApplyUiConfigToRuntime();
             SaveConfig();
             SetLastStatus("Pengaturan tersimpan ke AutoTranslate.ini");
             AddClientMessage(0xFF00FF00, "[ATranslate] Pengaturan tersimpan ke AutoTranslate.ini");
         }
 
-        if (ImGui::Button("Tes Translate (Groq)", ImVec2(-1, 24))) {
-            std::string cleanKey   = SanitizeToken(g_ApiKeyBuf);
-            std::string cleanModel = SanitizeToken(g_ModelBuf);
-            if (!cleanKey.empty() && !cleanModel.empty()) {
-                std::lock_guard<std::mutex> lock(g_ConfigMutex);
-                g_ApiKey = cleanKey;
-                g_Model  = cleanModel;
-            }
+        if (ImGui::Button("Tes Translate (Slang)", ImVec2(-1, 24))) {
+            ApplyUiConfigToRuntime();
             TranslateStyle testStyle = (cur == TranslateStyle::OFF) ? TranslateStyle::GANGSTER : cur;
-            SetLastStatus("Menguji koneksi & slang ke Groq...");
-            std::thread([testStyle]() {
-                if (!g_Running.load()) return;
-                bool ok = false;
-                std::string res = TranslateText("wkwk santuy bre, gw cabut duluan ya, mager bgt duit lg tipis", testStyle, 114, &ok);
-                if (ok) {
-                    EnqueueLocalMsg(0xFF00FF00, "[ATranslate TES - " + GetStyleName(testStyle) + "] " + res);
-                }
-            }).detach();
+            SetLastStatus("Menguji translate slang...");
+            EnqueueTranslateJob({ false, true, false, nullptr, "",
+                                  "wkwk santuy bre, gw cabut duluan ya, mager bgt duit jg lg tipis",
+                                  testStyle, 124 });
         }
 
         ImGui::Separator();
@@ -1504,7 +1859,7 @@ bool GetD3D9Addresses(void** outEndScene, void** outReset) {
 void MainThread(HMODULE hModule) {
     InitPaths();
     { std::ofstream f(g_LogPath, std::ios::trunc); }
-    WriteLog("AutoTranslate.asi v2.3 loaded.");
+    WriteLog("AutoTranslate.asi v2.4 loaded.");
 
     while (g_Running.load() && (g_SampBase = (DWORD)GetModuleHandleA("samp.dll")) == 0) {
         Sleep(200);
@@ -1514,6 +1869,8 @@ void MainThread(HMODULE hModule) {
     DWORD sendChatOverride = 0;
     DetectSampVersionAndMods();
     LoadConfig(&sendChatOverride);
+
+    std::thread(TranslateWorkerLoop).detach();
 
     DWORD pNetGame = 0, pInput = 0, pChat = 0;
     while (g_Running.load()) {
@@ -1615,6 +1972,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         CreateThread(nullptr, 0, (LPTHREAD_START_ROUTINE)MainThread, hModule, 0, nullptr);
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         g_Running.store(false);
+        g_JobCv.notify_all();
         if (g_GameHwnd && IsWindow(g_GameHwnd) && oWndProc) {
             if (g_IsUnicodeWnd) SetWindowLongPtrW(g_GameHwnd, GWLP_WNDPROC, (LONG_PTR)oWndProc);
             else SetWindowLongPtrA(g_GameHwnd, GWLP_WNDPROC, (LONG_PTR)oWndProc);
