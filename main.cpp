@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <d3d9.h>
+#include <cstdint>
 #include <string>
 #include <sstream>
 #include <vector>
@@ -21,6 +22,14 @@
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "d3d9.lib")
+#pragma comment(lib, "user32.lib")
+
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 0x00000800
+#endif
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 0x00002000
+#endif
 
 // ==========================================
 // STRUKTUR OFFSET PER VERSI SA-MP
@@ -36,7 +45,6 @@ struct SampOffsets {
 };
 
 // Default SA-MP 0.3.DL-R1 (EP: 0xFDB60)
-// Catatan: Semua offset bisa dioverride via AutoTranslate.ini bagian [Offsets]
 static SampOffsets g_Offsets = {
     "0.3.DL-R1",
     0x2ACA24, // CNetGame*
@@ -44,7 +52,7 @@ static SampOffsets g_Offsets = {
     0x2ACA14, // CInput*
     0x67650,  // CChat::AddEntry (5 args __thiscall)
     0x69340,  // CInput::Send
-    0x5860    // CLocalPlayer::Chat (dapat diubah via .ini bila berbeda)
+    0x5860    // CLocalPlayer::Chat (fallback / auto-verified via scan)
 };
 
 // ==========================================
@@ -87,32 +95,45 @@ std::queue<QueuedAction> g_SendQueue;
 std::mutex g_ConfigMutex;
 std::string g_ApiKey = "gsk_MASUKKAN_API_KEY_GROQ_ANDA_DISINI";
 std::string g_Model  = "llama-3.1-8b-instant";
+std::string g_LastStatus = "Siap.";
 char g_ApiKeyBuf[256] = { 0 };
+char g_ModelBuf[128]  = { 0 };
 bool g_ShowKey = false;
-int  g_ModelIdx = 0;
 
 bool g_HasCodSmp = false;
 bool g_HasSampAddon = false;
 bool g_SendChatHooked = false;
 bool g_SendCmdHooked = false;
+bool g_SetCursorPosHooked = false;
+bool g_ClipCursorHooked = false;
+bool g_SendChatIsCdecl = false;
+DWORD g_HookedSendChatRva = 0;
 
 DWORD g_SampBase = 0;
 HWND  g_GameHwnd = nullptr;
 IDirect3DDevice9* g_MainDevice = nullptr;
 WNDPROC oWndProc = nullptr;
 bool g_IsUnicodeWnd = false;
+int g_LastCursorX = 0;
+int g_LastCursorY = 0;
 
-// Typedef fungsi SA-MP & D3D9
-typedef void(__thiscall* tSendChat)(void* thisPtr, const char* szText);
+// Typedef fungsi SA-MP, D3D9, dan Win32
+typedef void(__thiscall* tSendChatThis)(void* thisPtr, const char* szText);
+typedef void(__cdecl* tSendChatCdecl)(const char* szText);
 typedef void(__thiscall* tSendCmd)(void* thisPtr, const char* szCmd);
 typedef void(__thiscall* tAddEntry)(void* thisPtr, int nType, const char* szText, const char* szPrefix, DWORD textColor, DWORD prefixColor);
 typedef HRESULT(APIENTRY* tEndScene)(IDirect3DDevice9*);
 typedef HRESULT(APIENTRY* tReset)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+typedef BOOL(WINAPI* tSetCursorPos)(int X, int Y);
+typedef BOOL(WINAPI* tClipCursor)(const RECT* lpRect);
 
-tSendChat oSendChat = nullptr;
-tSendCmd  oSendCmd  = nullptr;
-tEndScene oEndScene = nullptr;
-tReset    oReset    = nullptr;
+tSendChatThis  oSendChatThis  = nullptr;
+tSendChatCdecl oSendChatCdecl = nullptr;
+tSendCmd       oSendCmd       = nullptr;
+tEndScene      oEndScene      = nullptr;
+tReset         oReset         = nullptr;
+tSetCursorPos  oSetCursorPos  = nullptr;
+tClipCursor    oClipCursor    = nullptr;
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -129,6 +150,11 @@ void WriteLog(const std::string& msg) {
     char ts[32];
     snprintf(ts, sizeof(ts), "[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
     f << ts << msg << "\n";
+}
+
+void SetLastStatus(const std::string& s) {
+    std::lock_guard<std::mutex> lock(g_ConfigMutex);
+    g_LastStatus = s;
 }
 
 bool IsValidPtr(const void* ptr) {
@@ -159,12 +185,40 @@ bool SafeReadDword(DWORD addr, DWORD* outVal) {
     }
 }
 
+bool SafeReadInt32(DWORD addr, int32_t* outVal) {
+    __try {
+        if (!IsValidPtr((const void*)addr)) return false;
+        *outVal = *(int32_t*)addr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool SafeReadByte(DWORD addr, BYTE* outVal) {
     __try {
         if (!IsExecutablePtr((const void*)addr)) return false;
         *outVal = *(BYTE*)addr;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeCopyCString(const char* src, char* dst, size_t dstSize) {
+    if (!src || !dst || dstSize == 0) return false;
+    dst[0] = '\0';
+    __try {
+        if (!IsValidPtr(src)) return false;
+        for (size_t i = 0; i + 1 < dstSize; ++i) {
+            char c = src[i];
+            dst[i] = c;
+            if (c == '\0') return true;
+        }
+        dst[dstSize - 1] = '\0';
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        dst[0] = '\0';
         return false;
     }
 }
@@ -187,9 +241,18 @@ bool SafeCallSendCmd(tSendCmd fn, void* pInput, const char* szCmd) {
     }
 }
 
-bool SafeCallSendChat(tSendChat fn, void* pLocalPlayer, const char* szText) {
+bool SafeCallSendChatThis(tSendChatThis fn, void* pLocalPlayer, const char* szText) {
     __try {
         fn(pLocalPlayer, szText);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeCallSendChatCdecl(tSendChatCdecl fn, const char* szText) {
+    __try {
+        fn(szText);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -209,9 +272,56 @@ DWORD GetModuleEntryPoint(DWORD base) {
     }
 }
 
+bool GetCodeSection(DWORD base, DWORD* outStart, DWORD* outSize) {
+    __try {
+        if (!IsValidPtr((const void*)base)) return false;
+        auto dos = (PIMAGE_DOS_HEADER)base;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+        auto nt = (PIMAGE_NT_HEADERS)(base + dos->e_lfanew);
+        if (!IsValidPtr(nt) || nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+        IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+            if (strncmp((const char*)sec[i].Name, ".text", 5) == 0) {
+                *outStart = base + sec[i].VirtualAddress;
+                *outSize  = sec[i].Misc.VirtualSize;
+                return (*outSize > 16);
+            }
+        }
+        *outStart = base + nt->OptionalHeader.BaseOfCode;
+        *outSize  = nt->OptionalHeader.SizeOfCode;
+        return (*outSize > 16);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // ==========================================
-// KONFIGURASI (.INI)
+// STRING & KONFIGURASI (.INI)
 // ==========================================
+std::string ToLowerSafe(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) c = (char)std::tolower((unsigned char)c);
+    return out;
+}
+
+std::string Trim(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (unsigned char)s[start] <= ' ') start++;
+    size_t end = s.size();
+    while (end > start && (unsigned char)s[end - 1] <= ' ') end--;
+    return s.substr(start, end - start);
+}
+
+std::string SanitizeToken(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c > ' ' && c < 0x7F && c != '"' && c != '\'') out.push_back((char)c);
+    }
+    return out;
+}
+
 void InitPaths() {
     char path[MAX_PATH] = { 0 };
     GetModuleFileNameA(g_hModule, path, MAX_PATH);
@@ -232,12 +342,17 @@ DWORD ReadHexOffset(const char* key, DWORD defaultVal) {
 }
 
 void SaveConfig() {
-    std::lock_guard<std::mutex> lock(g_ConfigMutex);
-    WritePrivateProfileStringA("Config", "ApiKey", g_ApiKey.c_str(), g_IniPath.c_str());
-    WritePrivateProfileStringA("Config", "Model", g_Model.c_str(), g_IniPath.c_str());
+    std::string apiKey, model;
+    {
+        std::lock_guard<std::mutex> lock(g_ConfigMutex);
+        apiKey = g_ApiKey;
+        model  = g_Model;
+    }
+    WritePrivateProfileStringA("Config", "ApiKey", apiKey.c_str(), g_IniPath.c_str());
+    WritePrivateProfileStringA("Config", "Model", model.c_str(), g_IniPath.c_str());
 }
 
-void LoadConfig(bool applyOffsetOverrides) {
+void LoadConfig(DWORD* outSendChatOverride) {
     std::ifstream check(g_IniPath);
     bool exists = check.good();
     check.close();
@@ -255,18 +370,22 @@ void LoadConfig(bool applyOffsetOverrides) {
     GetPrivateProfileStringA("Config", "ApiKey", g_ApiKey.c_str(), keyBuf, sizeof(keyBuf), g_IniPath.c_str());
     GetPrivateProfileStringA("Config", "Model", g_Model.c_str(), modelBuf, sizeof(modelBuf), g_IniPath.c_str());
 
+    std::string cleanKey   = SanitizeToken(keyBuf);
+    std::string cleanModel = SanitizeToken(modelBuf);
+    if (cleanModel.empty()) cleanModel = "llama-3.1-8b-instant";
+
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
-        if (keyBuf[0] != '\0') g_ApiKey = keyBuf;
-        if (modelBuf[0] != '\0') g_Model = modelBuf;
+        g_ApiKey = cleanKey;
+        g_Model  = cleanModel;
         strncpy_s(g_ApiKeyBuf, g_ApiKey.c_str(), sizeof(g_ApiKeyBuf) - 1);
-        g_ModelIdx = (g_Model.find("70b") != std::string::npos) ? 1 : 0;
+        strncpy_s(g_ModelBuf, g_Model.c_str(), sizeof(g_ModelBuf) - 1);
     }
 
-    if (applyOffsetOverrides) {
-        g_Offsets.sendChat = ReadHexOffset("SendChat", g_Offsets.sendChat);
-        g_Offsets.sendCmd  = ReadHexOffset("SendCmd",  g_Offsets.sendCmd);
-        g_Offsets.addEntry = ReadHexOffset("AddEntry", g_Offsets.addEntry);
+    g_Offsets.sendCmd  = ReadHexOffset("SendCmd",  g_Offsets.sendCmd);
+    g_Offsets.addEntry = ReadHexOffset("AddEntry", g_Offsets.addEntry);
+    if (outSendChatOverride) {
+        *outSendChatOverride = ReadHexOffset("SendChat", 0);
     }
 }
 
@@ -290,9 +409,102 @@ void DetectSampVersionAndMods() {
                      (GetModuleHandleA("audio.asi") != nullptr);
 
     char msg[256];
-    snprintf(msg, sizeof(msg), "SA-MP detected: %s (EP=0x%lX) | CODSMP=%s | Addon=%s",
-             g_Offsets.name, ep, g_HasCodSmp ? "YES" : "NO", g_HasSampAddon ? "YES" : "NO");
+    snprintf(msg, sizeof(msg), "SA-MP detected: %s (base=0x%lX EP=0x%lX) | CODSMP=%s | Addon=%s",
+             g_Offsets.name, g_SampBase, ep, g_HasCodSmp ? "YES" : "NO", g_HasSampAddon ? "YES" : "NO");
     WriteLog(msg);
+}
+
+// Cari alamat asli CLocalPlayer::Chat dari dalam CInput::ProcessInput
+DWORD ResolveSendChatAddress(DWORD sendCmdAddr, DWORD overrideOffset, bool* outIsCdecl) {
+    *outIsCdecl = false;
+    if (overrideOffset != 0) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "SendChat override from INI: RVA=0x%lX", overrideOffset);
+        WriteLog(buf);
+        return g_SampBase + overrideOffset;
+    }
+
+    DWORD codeStart = 0, codeSize = 0;
+    if (!GetCodeSection(g_SampBase, &codeStart, &codeSize)) {
+        WriteLog("GetCodeSection failed, using default SendChat offset.");
+        return g_SampBase + g_Offsets.sendChat;
+    }
+
+    DWORD bestAddr = 0;
+    DWORD bestScore = 0;
+    bool bestCdecl = false;
+
+    for (DWORD i = 0; i + 5 < codeSize; ++i) {
+        DWORD addr = codeStart + i;
+        BYTE op = 0;
+        if (!SafeReadByte(addr, &op) || op != 0xE8) continue;
+
+        int32_t rel = 0;
+        if (!SafeReadInt32(addr + 1, &rel)) continue;
+        DWORD target = (DWORD)((intptr_t)(addr + 5) + rel);
+        if (target != sendCmdAddr) continue;
+
+        char foundBuf[128];
+        snprintf(foundBuf, sizeof(foundBuf), "Found CALL CInput::Send at RVA 0x%lX", addr - g_SampBase);
+        WriteLog(foundBuf);
+
+        DWORD scanBegin = (addr > codeStart + 0x90) ? (addr - 0x90) : codeStart;
+        DWORD scanEnd   = (addr + 0xB0 < codeStart + codeSize - 8) ? (addr + 0xB0) : (codeStart + codeSize - 8);
+
+        for (DWORD p = scanBegin; p < scanEnd; ++p) {
+            BYTE op2 = 0;
+            if (!SafeReadByte(p, &op2) || op2 != 0xE8) continue;
+            int32_t rel2 = 0;
+            if (!SafeReadInt32(p + 1, &rel2)) continue;
+            DWORD cand = (DWORD)((intptr_t)(p + 5) + rel2);
+            if (cand <= g_SampBase) continue;
+            DWORD candRva = cand - g_SampBase;
+            if (cand == sendCmdAddr || candRva == g_Offsets.addEntry) continue;
+            if (candRva < 0x4000 || candRva > 0x9000) continue;
+
+            BYTE b0 = 0, b1 = 0, b2 = 0, f0 = 0, f6 = 0;
+            SafeReadByte(p + 5, &b0);
+            SafeReadByte(p + 6, &b1);
+            SafeReadByte(p + 7, &b2);
+            SafeReadByte(cand, &f0);
+            SafeReadByte(cand + 6, &f6);
+            if (f0 == 0xC3 || f6 == 0xC3) continue; // skip getter super kecil
+
+            bool isCdecl = (b0 == 0x83 && b1 == 0xC4 && b2 == 0x04);
+            int dist = (int)(p - addr);
+
+            DWORD score = 100;
+            if (candRva == g_Offsets.sendChat) score += 1000;
+            if (candRva >= 0x5000 && candRva <= 0x6500) score += 200;
+            int absDist = dist < 0 ? -dist : dist;
+            if (absDist < 128) score += (128 - absDist);
+
+            char logBuf[160];
+            snprintf(logBuf, sizeof(logBuf),
+                     "Candidate SendChat: RVA=0x%lX dist=%+d cdecl=%d score=%lu first=0x%02X",
+                     candRva, dist, isCdecl ? 1 : 0, score, f0);
+            WriteLog(logBuf);
+
+            if (score > bestScore) {
+                bestScore = score;
+                bestAddr  = cand;
+                bestCdecl = isCdecl;
+            }
+        }
+    }
+
+    if (bestAddr != 0) {
+        *outIsCdecl = bestCdecl;
+        char selBuf[128];
+        snprintf(selBuf, sizeof(selBuf), "Selected SendChat RVA=0x%lX (cdecl=%d)", bestAddr - g_SampBase, bestCdecl ? 1 : 0);
+        WriteLog(selBuf);
+        return bestAddr;
+    }
+
+    char fbBuf[128];
+    snprintf(fbBuf, sizeof(fbBuf), "No SendChat caller candidate found, fallback RVA=0x%lX", g_Offsets.sendChat);
+    WriteLog(fbBuf);
+    return g_SampBase + g_Offsets.sendChat;
 }
 
 // ==========================================
@@ -306,7 +518,6 @@ void AddClientMessage(DWORD colorARGB, const char* text) {
     auto fn = (tAddEntry)(g_SampBase + g_Offsets.addEntry);
     if (!IsExecutablePtr((const void*)fn)) return;
 
-    // CHAT_TYPE_DEBUG = 8 (mencetak langsung text tanpa prefix)
     if (!SafeCallAddEntry(fn, (void*)pChat, 8, text, "", colorARGB, 0)) {
         WriteLog("WARNING: Exception caught in SafeCallAddEntry!");
     }
@@ -317,26 +528,32 @@ void EnqueueLocalMsg(DWORD colorARGB, const std::string& text) {
     g_SendQueue.push({ ActionType::LOCAL_MSG, nullptr, colorARGB, text });
 }
 
-std::string ToLowerSafe(const std::string& s) {
-    std::string out = s;
-    for (char& c : out) c = (char)std::tolower((unsigned char)c);
+std::string NormalizeForSamp(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        unsigned char c = (unsigned char)input[i];
+        // Normalisasi tanda kutip/strip UTF-8 ke ASCII untuk chat SA-MP
+        if (c == 0xE2 && i + 2 < input.size()) {
+            unsigned char c1 = (unsigned char)input[i + 1];
+            unsigned char c2 = (unsigned char)input[i + 2];
+            if (c1 == 0x80 && (c2 == 0x98 || c2 == 0x99)) { out.push_back('\''); i += 2; continue; }
+            if (c1 == 0x80 && (c2 == 0x9C || c2 == 0x9D)) { out.push_back('"');  i += 2; continue; }
+            if (c1 == 0x80 && (c2 == 0x93 || c2 == 0x94)) { out.push_back('-');  i += 2; continue; }
+            if (c1 == 0x80 && c2 == 0xA6)                 { out += "...";        i += 2; continue; }
+        }
+        if (c == '\r' || c == '\n' || c == '\t') out.push_back(' ');
+        else if (c >= 0x20 && c < 0x7F) out.push_back((char)c);
+        else if (c == 0xC2 && i + 1 < input.size() && (unsigned char)input[i + 1] == 0xA0) {
+            out.push_back(' ');
+            ++i;
+        }
+    }
     return out;
 }
 
-std::string Trim(const std::string& s) {
-    size_t start = 0;
-    while (start < s.size() && (unsigned char)s[start] <= ' ') start++;
-    size_t end = s.size();
-    while (end > start && (unsigned char)s[end - 1] <= ' ') end--;
-    return s.substr(start, end - start);
-}
-
 std::string SanitizeOutput(std::string s, size_t maxLen) {
-    for (char& c : s) {
-        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
-        else if ((unsigned char)c < 0x20) c = ' ';
-    }
-    s = Trim(s);
+    s = Trim(NormalizeForSamp(s));
     if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
         s = Trim(s.substr(1, s.size() - 2));
     }
@@ -367,7 +584,7 @@ std::string GetStylePrompt(TranslateStyle style) {
 }
 
 // ==========================================
-// JSON & GROQ API (WINHTTP)
+// JSON & GROQ API (WINHTTP + TLS 1.2/1.3)
 // ==========================================
 std::string EscapeJson(const std::string& s) {
     std::ostringstream o;
@@ -389,14 +606,22 @@ std::string EscapeJson(const std::string& s) {
     return o.str();
 }
 
-std::string ExtractJsonFieldAfter(const std::string& json, size_t startPos, const char* key) {
+int HexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, const char* key) {
     std::string pattern = std::string("\"") + key + "\"";
     size_t pos = json.find(pattern, startPos);
     if (pos == std::string::npos) return "";
     pos = json.find(':', pos + pattern.size());
     if (pos == std::string::npos) return "";
-    pos = json.find('"', pos + 1);
-    if (pos == std::string::npos) return "";
+    pos++;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) pos++;
+    if (pos >= json.size() || json[pos] != '"') return "";
     pos++;
 
     std::string out;
@@ -405,7 +630,25 @@ std::string ExtractJsonFieldAfter(const std::string& json, size_t startPos, cons
         char c = json[i];
         if (escaped) {
             if (c == 'n' || c == 't') out.push_back(' ');
-            else if (c != 'r') out.push_back(c);
+            else if (c == 'r' || c == 'b' || c == 'f') {}
+            else if (c == 'u' && i + 4 < json.size()) {
+                int h0 = HexVal(json[i + 1]);
+                int h1 = HexVal(json[i + 2]);
+                int h2 = HexVal(json[i + 3]);
+                int h3 = HexVal(json[i + 4]);
+                if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                    uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    if (cp == 0x2018 || cp == 0x2019) out.push_back('\'');
+                    else if (cp == 0x201C || cp == 0x201D) out.push_back('"');
+                    else if (cp == 0x2013 || cp == 0x2014) out.push_back('-');
+                    else if (cp == 0x2026) out += "...";
+                    else if (cp == 0x00A0) out.push_back(' ');
+                    else if (cp >= 0x20 && cp < 0x7F) out.push_back((char)cp);
+                    i += 4;
+                }
+            } else {
+                out.push_back(c);
+            }
             escaped = false;
         } else if (c == '\\') {
             escaped = true;
@@ -418,30 +661,70 @@ std::string ExtractJsonFieldAfter(const std::string& json, size_t startPos, cons
     return out;
 }
 
-std::string TranslateText(const std::string& input, TranslateStyle style, size_t maxLen) {
+std::string TranslateText(const std::string& input, TranslateStyle style, size_t maxLen, bool* outSuccess = nullptr) {
+    if (outSuccess) *outSuccess = false;
     if (style == TranslateStyle::OFF || input.empty()) return input;
 
     std::string apiKey, model;
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
         apiKey = g_ApiKey;
-        model = g_Model;
+        model  = g_Model;
     }
 
     if (apiKey.empty() || apiKey.find("MASUKKAN_API_KEY") != std::string::npos) {
-        EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] API Key Groq belum diisi! Atur di /tmenu atau AutoTranslate.ini");
+        SetLastStatus("Error: API Key Groq belum diisi.");
+        EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] API Key Groq belum diisi! Atur di /tmenu lalu klik Simpan.");
         return SanitizeOutput(input, maxLen);
     }
 
-    HINTERNET hSession = WinHttpOpen(L"SAMPAutoTranslate/2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return input;
-    WinHttpSetTimeouts(hSession, 4000, 4000, 4000, 7000);
+    HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 SAMPAutoTranslate/2.1",
+                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME,
+                                     WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        char ebuf[96];
+        snprintf(ebuf, sizeof(ebuf), "WinHttpOpen failed err=%lu", GetLastError());
+        WriteLog(ebuf);
+        SetLastStatus(ebuf);
+        EnqueueLocalMsg(0xFFFF5555, std::string("[ATranslate] ") + ebuf);
+        return SanitizeOutput(input, maxLen);
+    }
+
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
+        protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+    }
+    WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 8000);
 
     HINTERNET hConnect = WinHttpConnect(hSession, L"api.groq.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hConnect) { WinHttpCloseHandle(hSession); return input; }
+    if (!hConnect) {
+        DWORD err = GetLastError();
+        WinHttpCloseHandle(hSession);
+        char ebuf[96];
+        snprintf(ebuf, sizeof(ebuf), "WinHttpConnect failed err=%lu", err);
+        WriteLog(ebuf);
+        SetLastStatus(ebuf);
+        EnqueueLocalMsg(0xFFFF5555, std::string("[ATranslate] ") + ebuf);
+        return SanitizeOutput(input, maxLen);
+    }
 
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", L"/openai/v1/chat/completions", nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (!hRequest) { WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return input; }
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", L"/openai/v1/chat/completions",
+                                            nullptr, WINHTTP_NO_REFERER,
+                                            WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                            WINHTTP_FLAG_SECURE);
+    if (!hRequest) {
+        DWORD err = GetLastError();
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        char ebuf[96];
+        snprintf(ebuf, sizeof(ebuf), "WinHttpOpenRequest failed err=%lu", err);
+        WriteLog(ebuf);
+        SetLastStatus(ebuf);
+        EnqueueLocalMsg(0xFFFF5555, std::string("[ATranslate] ") + ebuf);
+        return SanitizeOutput(input, maxLen);
+    }
 
     std::string body = R"({"model":")" + EscapeJson(model) +
         R"(","messages":[{"role":"system","content":")" + EscapeJson(GetStylePrompt(style)) +
@@ -449,15 +732,18 @@ std::string TranslateText(const std::string& input, TranslateStyle style, size_t
         R"("}],"temperature":0.6,"max_tokens":120})";
 
     std::wstring wKey(apiKey.begin(), apiKey.end());
-    std::wstring headers = L"Content-Type: application/json\r\nAuthorization: Bearer " + wKey + L"\r\n";
+    std::wstring headers = L"Content-Type: application/json\r\nAccept: application/json\r\nAuthorization: Bearer " + wKey + L"\r\n";
 
-    BOOL ok = WinHttpSendRequest(hRequest, headers.c_str(), (DWORD)-1L, (LPVOID)body.c_str(), (DWORD)body.size(), (DWORD)body.size(), 0);
+    BOOL ok = WinHttpSendRequest(hRequest, headers.c_str(), (DWORD)-1L,
+                                 (LPVOID)body.c_str(), (DWORD)body.size(), (DWORD)body.size(), 0);
     DWORD statusCode = 0;
+    DWORD lastErr = 0;
     std::string response;
 
     if (ok && WinHttpReceiveResponse(hRequest, nullptr)) {
         DWORD statusSize = sizeof(statusCode);
-        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
 
         DWORD dwSize = 0;
         do {
@@ -470,7 +756,7 @@ std::string TranslateText(const std::string& input, TranslateStyle style, size_t
             }
         } while (dwSize > 0);
     } else {
-        WriteLog("Groq HTTP request failed (timeout/network).");
+        lastErr = GetLastError();
     }
 
     WinHttpCloseHandle(hRequest);
@@ -478,63 +764,97 @@ std::string TranslateText(const std::string& input, TranslateStyle style, size_t
     WinHttpCloseHandle(hSession);
 
     if (statusCode != 200) {
-        char errLog[256];
-        snprintf(errLog, sizeof(errLog), "Groq HTTP status=%lu", statusCode);
-        WriteLog(errLog);
-        if (statusCode == 401) {
-            EnqueueLocalMsg(0xFFFF5555, "[ATranslate] API Key Groq tidak valid (HTTP 401).");
-        } else if (statusCode == 429) {
-            EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] Rate limit Groq (HTTP 429), coba lagi sebentar.");
+        std::string apiErr = ExtractJsonStringAfter(response, 0, "message");
+        if (apiErr.empty() && !response.empty()) apiErr = SanitizeOutput(response, 100);
+        char errLog[320];
+        if (statusCode == 0) {
+            snprintf(errLog, sizeof(errLog), "HTTP gagal (winhttp err=%lu) cek koneksi/firewall/TLS.", lastErr);
+        } else {
+            snprintf(errLog, sizeof(errLog), "Groq HTTP %lu: %s", statusCode, apiErr.empty() ? "unknown error" : apiErr.c_str());
         }
+        WriteLog(errLog);
+        SetLastStatus(errLog);
+        std::string chatErr = "[ATranslate] ";
+        chatErr += errLog;
+        if (chatErr.size() > 135) chatErr.resize(135);
+        EnqueueLocalMsg(0xFFFF5555, chatErr);
         return SanitizeOutput(input, maxLen);
     }
 
     size_t choicesPos = response.find("\"choices\"");
-    if (choicesPos == std::string::npos) return SanitizeOutput(input, maxLen);
-    size_t msgPos = response.find("\"message\"", choicesPos);
-    if (msgPos == std::string::npos) return SanitizeOutput(input, maxLen);
+    size_t msgPos = (choicesPos != std::string::npos) ? response.find("\"message\"", choicesPos) : std::string::npos;
+    if (msgPos == std::string::npos) {
+        WriteLog("Groq HTTP 200 tapi choices/message tidak ditemukan: " + response.substr(0, 200));
+        SetLastStatus("Error: Format JSON Groq tidak sesuai.");
+        return SanitizeOutput(input, maxLen);
+    }
 
-    std::string translated = SanitizeOutput(ExtractJsonFieldAfter(response, msgPos, "content"), maxLen);
-    return translated.empty() ? SanitizeOutput(input, maxLen) : translated;
+    std::string translated = SanitizeOutput(ExtractJsonStringAfter(response, msgPos, "content"), maxLen);
+    if (translated.empty()) {
+        WriteLog("Groq HTTP 200 tapi content kosong.");
+        SetLastStatus("Error: Hasil translate kosong.");
+        return SanitizeOutput(input, maxLen);
+    }
+
+    if (outSuccess) *outSuccess = true;
+    SetLastStatus("OK: " + translated);
+    return translated;
 }
 
 // ==========================================
-// HOOKS: SENDCHAT & SENDCOMMAND
+// HOOKS: SENDCHAT (THISCALL & CDECL) & SENDCOMMAND
 // ==========================================
-void __fastcall Hook_SendChat(void* thisPtr, void* edx, const char* szText) {
-    if (!szText || szText[0] == '\0') {
-        if (oSendChat) SafeCallSendChat(oSendChat, thisPtr, szText);
+void HandleChatIntercept(void* thisPtr, bool isCdecl, const char* szText) {
+    char safeBuf[256];
+    if (!SafeCopyCString(szText, safeBuf, sizeof(safeBuf)) || safeBuf[0] == '\0') {
+        if (isCdecl && oSendChatCdecl) SafeCallSendChatCdecl(oSendChatCdecl, szText);
+        else if (!isCdecl && oSendChatThis) SafeCallSendChatThis(oSendChatThis, thisPtr, szText);
         return;
     }
 
     TranslateStyle style = g_CurrentStyle.load();
-    if (style != TranslateStyle::OFF) {
-        std::string orig(szText);
-        std::thread([thisPtr, orig, style]() {
+    if (style != TranslateStyle::OFF && safeBuf[0] != '/') {
+        std::string orig(safeBuf);
+        WriteLog("[CHAT IN] " + orig);
+        std::thread([thisPtr, isCdecl, orig, style]() {
             if (!g_Running.load()) return;
-            std::string translated = TranslateText(orig, style, 120);
+            bool ok = false;
+            std::string translated = TranslateText(orig, style, 120, &ok);
+            WriteLog(std::string(ok ? "[CHAT OUT OK] " : "[CHAT OUT FALLBACK] ") + translated);
             std::lock_guard<std::mutex> lock(g_QueueMutex);
-            g_SendQueue.push({ ActionType::SEND_CHAT, thisPtr, 0, translated });
+            g_SendQueue.push({ ActionType::SEND_CHAT, isCdecl ? nullptr : thisPtr, 0, translated });
         }).detach();
         return;
     }
 
-    if (oSendChat) SafeCallSendChat(oSendChat, thisPtr, szText);
+    if (isCdecl && oSendChatCdecl) SafeCallSendChatCdecl(oSendChatCdecl, safeBuf);
+    else if (!isCdecl && oSendChatThis) SafeCallSendChatThis(oSendChatThis, thisPtr, safeBuf);
+}
+
+void __fastcall Hook_SendChatThis(void* thisPtr, void* edx, const char* szText) {
+    HandleChatIntercept(thisPtr, false, szText);
+}
+
+void __cdecl Hook_SendChatCdecl(const char* szText) {
+    HandleChatIntercept(nullptr, true, szText);
 }
 
 void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
-    if (!szCmd) {
+    char safeBuf[256];
+    if (!SafeCopyCString(szCmd, safeBuf, sizeof(safeBuf))) {
         if (oSendCmd) SafeCallSendCmd(oSendCmd, thisPtr, szCmd);
         return;
     }
 
-    std::string cmdStr(szCmd);
+    std::string cmdStr(safeBuf);
     std::string trimmed = Trim(cmdStr);
     std::string lowerCmd = ToLowerSafe(trimmed);
 
     // Command: /tmenu
     if (lowerCmd == "/tmenu") {
-        g_MenuOpen.store(!g_MenuOpen.load());
+        bool nextState = !g_MenuOpen.load();
+        g_MenuOpen.store(nextState);
+        WriteLog(nextState ? "/tmenu OPEN" : "/tmenu CLOSE");
         return;
     }
 
@@ -546,18 +866,23 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
         if (arg == "off") {
             g_CurrentStyle.store(TranslateStyle::OFF);
             AddClientMessage(0xFFFFAA00, "[ATranslate] Auto translate dimatikan.");
+            WriteLog("Mode changed -> OFF");
         } else if (arg == "gangster") {
             g_CurrentStyle.store(TranslateStyle::GANGSTER);
             AddClientMessage(0xFF00FF00, "[ATranslate] Mode aktif: Gangster");
+            WriteLog("Mode changed -> Gangster");
         } else if (arg == "formal") {
             g_CurrentStyle.store(TranslateStyle::FORMAL);
             AddClientMessage(0xFF00FF00, "[ATranslate] Mode aktif: Formal");
+            WriteLog("Mode changed -> Formal");
         } else if (arg == "biker") {
             g_CurrentStyle.store(TranslateStyle::BIKER);
             AddClientMessage(0xFF00FF00, "[ATranslate] Mode aktif: Biker");
+            WriteLog("Mode changed -> Biker");
         } else if (arg == "faction") {
             g_CurrentStyle.store(TranslateStyle::FACTION);
             AddClientMessage(0xFF00FF00, "[ATranslate] Mode aktif: Faction");
+            WriteLog("Mode changed -> Faction");
         } else {
             AddClientMessage(0xFFFFFFFF, "Gunakan: /atranslate [gangster/formal/biker/faction/off]");
         }
@@ -570,9 +895,12 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
         std::string prefix = trimmed.substr(0, 4);
         std::string message = Trim(trimmed.substr(4));
         if (!message.empty()) {
+            WriteLog("[CMD IN] " + prefix + message);
             std::thread([prefix, message, style]() {
                 if (!g_Running.load()) return;
-                std::string translated = TranslateText(message, style, 114);
+                bool ok = false;
+                std::string translated = TranslateText(message, style, 114, &ok);
+                WriteLog(std::string(ok ? "[CMD OUT OK] " : "[CMD OUT FALLBACK] ") + prefix + translated);
                 std::lock_guard<std::mutex> lock(g_QueueMutex);
                 g_SendQueue.push({ ActionType::SEND_CMD, nullptr, 0, prefix + translated });
             }).detach();
@@ -580,7 +908,24 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
         }
     }
 
-    if (oSendCmd) SafeCallSendCmd(oSendCmd, thisPtr, szCmd);
+    if (oSendCmd) SafeCallSendCmd(oSendCmd, thisPtr, safeBuf);
+}
+
+// ==========================================
+// CURSOR HOOKS (FIX KURSOR MACET DI /tmenu)
+// ==========================================
+BOOL WINAPI Hook_SetCursorPos(int X, int Y) {
+    if (g_Running.load() && g_MenuOpen.load()) {
+        return TRUE;
+    }
+    return oSetCursorPos ? oSetCursorPos(X, Y) : FALSE;
+}
+
+BOOL WINAPI Hook_ClipCursor(const RECT* lpRect) {
+    if (g_Running.load() && g_MenuOpen.load() && lpRect != nullptr) {
+        return TRUE;
+    }
+    return oClipCursor ? oClipCursor(lpRect) : FALSE;
 }
 
 // ==========================================
@@ -599,7 +944,8 @@ LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam
             return 0;
         }
         if (uMsg == WM_SETCURSOR) {
-            SetCursor(LoadCursor(nullptr, IDC_ARROW));
+            // Hindari kursor ganda/kedip: biarkan ImGui render kursor DX9
+            SetCursor(nullptr);
             return TRUE;
         }
 
@@ -637,9 +983,13 @@ void FlushSendQueue() {
             if (SafeReadDword(g_SampBase + g_Offsets.inputPtr, &pInput) && pInput) {
                 SafeCallSendCmd(oSendCmd, (void*)pInput, item.text.c_str());
             }
-        } else if (item.type == ActionType::SEND_CHAT && oSendChat) {
-            if (IsValidPtr(item.chatThisPtr)) {
-                SafeCallSendChat(oSendChat, item.chatThisPtr, item.text.c_str());
+        } else if (item.type == ActionType::SEND_CHAT) {
+            if (g_SendChatIsCdecl && oSendChatCdecl) {
+                SafeCallSendChatCdecl(oSendChatCdecl, item.text.c_str());
+            } else if (!g_SendChatIsCdecl && oSendChatThis && IsValidPtr(item.chatThisPtr)) {
+                SafeCallSendChatThis(oSendChatThis, item.chatThisPtr, item.text.c_str());
+            } else {
+                WriteLog("WARNING: FlushSendQueue SEND_CHAT gagal (pointer/hook tidak valid).");
             }
         }
     }
@@ -647,7 +997,7 @@ void FlushSendQueue() {
 
 void RenderTranslateMenu() {
     bool open = true;
-    ImGui::SetNextWindowSize(ImVec2(350, 325), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(375, 420), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Auto-Translate (/tmenu)", &open, ImGuiWindowFlags_NoCollapse)) {
         TranslateStyle cur = g_CurrentStyle.load();
         ImGui::Text("Mode Aktif : %s", GetStyleName(cur).c_str());
@@ -670,24 +1020,62 @@ void RenderTranslateMenu() {
         ImGui::InputText("##apikey", g_ApiKeyBuf, sizeof(g_ApiKeyBuf), keyFlags);
         ImGui::Checkbox("Tampilkan key", &g_ShowKey);
 
-        const char* models[] = { "llama-3.1-8b-instant", "llama-3.3-70b-versatile" };
+        ImGui::Text("Model Groq:");
         ImGui::SetNextItemWidth(-1);
-        ImGui::Combo("##model", &g_ModelIdx, models, 2);
+        ImGui::InputText("##model", g_ModelBuf, sizeof(g_ModelBuf));
+        if (ImGui::Button("8B Instant", ImVec2(170, 22))) {
+            strncpy_s(g_ModelBuf, "llama-3.1-8b-instant", sizeof(g_ModelBuf) - 1);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("70B Versatile", ImVec2(170, 22))) {
+            strncpy_s(g_ModelBuf, "llama-3.3-70b-versatile", sizeof(g_ModelBuf) - 1);
+        }
 
         if (ImGui::Button("Simpan ke AutoTranslate.ini", ImVec2(-1, 24))) {
+            std::string cleanKey   = SanitizeToken(g_ApiKeyBuf);
+            std::string cleanModel = SanitizeToken(g_ModelBuf);
+            if (cleanModel.empty()) cleanModel = "llama-3.1-8b-instant";
             {
                 std::lock_guard<std::mutex> lock(g_ConfigMutex);
-                g_ApiKey = g_ApiKeyBuf;
-                g_Model = models[g_ModelIdx];
+                g_ApiKey = cleanKey;
+                g_Model  = cleanModel;
+                strncpy_s(g_ApiKeyBuf, g_ApiKey.c_str(), sizeof(g_ApiKeyBuf) - 1);
+                strncpy_s(g_ModelBuf, g_Model.c_str(), sizeof(g_ModelBuf) - 1);
             }
             SaveConfig();
+            SetLastStatus("Pengaturan tersimpan ke AutoTranslate.ini");
             AddClientMessage(0xFF00FF00, "[ATranslate] Pengaturan tersimpan ke AutoTranslate.ini");
         }
 
+        if (ImGui::Button("Tes Translate (Groq)", ImVec2(-1, 24))) {
+            TranslateStyle testStyle = (cur == TranslateStyle::OFF) ? TranslateStyle::FORMAL : cur;
+            SetLastStatus("Menguji koneksi ke Groq...");
+            std::thread([testStyle]() {
+                if (!g_Running.load()) return;
+                bool ok = false;
+                std::string res = TranslateText("halo bro apa kabar hari ini", testStyle, 114, &ok);
+                if (ok) {
+                    EnqueueLocalMsg(0xFF00FF00, "[ATranslate TES OK] " + res);
+                }
+            }).detach();
+        }
+
         ImGui::Separator();
-        ImGui::TextWrapped("Chat hook: %s | Cmd hook: %s (ESC untuk tutup)",
-                           g_SendChatHooked ? "OK" : "OFF",
-                           g_SendCmdHooked ? "OK" : "OFF");
+        std::string statusCopy;
+        {
+            std::lock_guard<std::mutex> lock(g_ConfigMutex);
+            statusCopy = g_LastStatus;
+        }
+        ImGui::TextWrapped("Status: %s", statusCopy.c_str());
+        ImGui::Text("Chat: %s (0x%lX %s) | Cmd: %s",
+                    g_SendChatHooked ? "OK" : "OFF",
+                    g_HookedSendChatRva,
+                    g_SendChatIsCdecl ? "cdecl" : "this",
+                    g_SendCmdHooked ? "OK" : "OFF");
+        ImGui::Text("Cursor Hook: Set=%s Clip=%s | Pos=(%d,%d)",
+                    g_SetCursorPosHooked ? "OK" : "OFF",
+                    g_ClipCursorHooked ? "OK" : "OFF",
+                    g_LastCursorX, g_LastCursorY);
     }
     ImGui::End();
 
@@ -714,6 +1102,7 @@ HRESULT APIENTRY Hook_EndScene(IDirect3DDevice9* pDevice) {
                 ImGuiIO& io = ImGui::GetIO();
                 io.IniFilename = nullptr;
                 io.LogFilename = nullptr;
+                io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
                 ImGui_ImplWin32_Init(g_GameHwnd);
                 ImGui_ImplDX9_Init(pDevice);
                 g_ImGuiInit.store(true);
@@ -728,18 +1117,36 @@ HRESULT APIENTRY Hook_EndScene(IDirect3DDevice9* pDevice) {
         static bool s_prevMenuOpen = false;
         bool curOpen = g_MenuOpen.load();
         if (curOpen && !s_prevMenuOpen) {
-            ClipCursor(nullptr);
+            if (oClipCursor) oClipCursor(nullptr);
+            else ClipCursor(nullptr);
+            ReleaseCapture();
+            SetCursor(nullptr);
+            if (g_ImGuiInit.load()) {
+                ImGuiIO& io = ImGui::GetIO();
+                io.AddMouseButtonEvent(0, false);
+                io.AddMouseButtonEvent(1, false);
+                io.AddMouseButtonEvent(2, false);
+            }
         }
         s_prevMenuOpen = curOpen;
 
         if (g_ImGuiInit.load() && curOpen && pDevice->TestCooperativeLevel() == D3D_OK) {
             ImGui_ImplDX9_NewFrame();
             ImGui_ImplWin32_NewFrame();
+
+            ImGuiIO& io = ImGui::GetIO();
+            if (g_GameHwnd && GetForegroundWindow() == g_GameHwnd) {
+                POINT pt;
+                if (GetCursorPos(&pt) && ScreenToClient(g_GameHwnd, &pt)) {
+                    g_LastCursorX = pt.x;
+                    g_LastCursorY = pt.y;
+                    io.AddMousePosEvent((float)pt.x, (float)pt.y);
+                }
+            }
+            io.MouseDrawCursor = true;
+
             ImGui::NewFrame();
-            ImGui::GetIO().MouseDrawCursor = true;
-
             RenderTranslateMenu();
-
             ImGui::EndFrame();
             ImGui::Render();
             ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
@@ -762,7 +1169,6 @@ HRESULT APIENTRY Hook_Reset(IDirect3DDevice9* pDevice, D3DPRESENT_PARAMETERS* pP
     return hr;
 }
 
-// Ambil vtable asli d3d9.dll via dummy device (aman dari hook Addon/CODSMP/Overlay)
 bool GetD3D9Addresses(void** outEndScene, void** outReset) {
     WNDCLASSEXA wc = { sizeof(WNDCLASSEXA), CS_CLASSDC, DefWindowProcA, 0L, 0L, GetModuleHandleA(nullptr), nullptr, nullptr, nullptr, nullptr, "ATDummyDX9", nullptr };
     RegisterClassExA(&wc);
@@ -807,19 +1213,18 @@ bool GetD3D9Addresses(void** outEndScene, void** outReset) {
 // ==========================================
 void MainThread(HMODULE hModule) {
     InitPaths();
-    // Reset log setiap game dijalankan
     { std::ofstream f(g_LogPath, std::ios::trunc); }
-    WriteLog("AutoTranslate.asi loaded.");
+    WriteLog("AutoTranslate.asi v2.1 loaded.");
 
     while (g_Running.load() && (g_SampBase = (DWORD)GetModuleHandleA("samp.dll")) == 0) {
         Sleep(200);
     }
     if (!g_Running.load()) return;
 
+    DWORD sendChatOverride = 0;
     DetectSampVersionAndMods();
-    LoadConfig(true);
+    LoadConfig(&sendChatOverride);
 
-    // Tunggu sampai CNetGame, CInput, dan CChat benar-benar siap (menghindari race dengan Addon 2.6 & CODSMP)
     DWORD pNetGame = 0, pInput = 0, pChat = 0;
     while (g_Running.load()) {
         SafeReadDword(g_SampBase + g_Offsets.netGamePtr, &pNetGame);
@@ -828,7 +1233,7 @@ void MainThread(HMODULE hModule) {
         if (pNetGame && pInput && pChat) break;
         Sleep(250);
     }
-    Sleep(800); // beri waktu CODSMP & SA-MP Addon 2.6 menyelesaikan hook startup mereka
+    Sleep(800);
     if (!g_Running.load()) return;
 
     MH_STATUS mhInit = MH_Initialize();
@@ -837,11 +1242,30 @@ void MainThread(HMODULE hModule) {
         return;
     }
 
+    // Hook SetCursorPos & ClipCursor supaya kursor bebas saat /tmenu terbuka
+    HMODULE hUser32 = GetModuleHandleA("user32.dll");
+    if (hUser32) {
+        void* pSetCursorPos = (void*)GetProcAddress(hUser32, "SetCursorPos");
+        void* pClipCursor   = (void*)GetProcAddress(hUser32, "ClipCursor");
+        if (pSetCursorPos) {
+            MH_STATUS s = MH_CreateHook(pSetCursorPos, &Hook_SetCursorPos, reinterpret_cast<LPVOID*>(&oSetCursorPos));
+            g_SetCursorPosHooked = (s == MH_OK);
+        }
+        if (pClipCursor) {
+            MH_STATUS s = MH_CreateHook(pClipCursor, &Hook_ClipCursor, reinterpret_cast<LPVOID*>(&oClipCursor));
+            g_ClipCursorHooked = (s == MH_OK);
+        }
+        char curLog[128];
+        snprintf(curLog, sizeof(curLog), "Cursor hooks: SetCursorPos=%s ClipCursor=%s",
+                 g_SetCursorPosHooked ? "OK" : "OFF", g_ClipCursorHooked ? "OK" : "OFF");
+        WriteLog(curLog);
+    }
+
     // Hook D3D9 EndScene & Reset
     void* pEndScene = nullptr;
     void* pReset = nullptr;
     if (!GetD3D9Addresses(&pEndScene, &pReset)) {
-        WriteLog("Dummy D3D9 failed (mungkin exclusive fullscreen), fallback ke 0xC97C28...");
+        WriteLog("Dummy D3D9 failed, fallback ke 0xC97C28...");
         DWORD devAddr = 0;
         while (g_Running.load() && (!SafeReadDword(0xC97C28, &devAddr) || !devAddr)) {
             Sleep(150);
@@ -868,20 +1292,25 @@ void MainThread(HMODULE hModule) {
         MH_STATUS sc = MH_CreateHook((void*)sendCmdAddr, &Hook_SendCmd, reinterpret_cast<LPVOID*>(&oSendCmd));
         g_SendCmdHooked = (sc == MH_OK);
         char logBuf[160];
-        snprintf(logBuf, sizeof(logBuf), "SendCmd Hook: addr=0x%lX firstByte=0x%02X status=%d", sendCmdAddr, bCmd, (int)sc);
+        snprintf(logBuf, sizeof(logBuf), "SendCmd Hook: addr=0x%lX (RVA=0x%lX) first=0x%02X status=%d",
+                 sendCmdAddr, g_Offsets.sendCmd, bCmd, (int)sc);
         WriteLog(logBuf);
     } else {
         WriteLog("ERROR: SendCmd address not executable!");
     }
 
-    // Hook CLocalPlayer::Chat
-    DWORD sendChatAddr = g_SampBase + g_Offsets.sendChat;
+    // Auto-resolve & Hook CLocalPlayer::Chat (chat biasa)
+    DWORD sendChatAddr = ResolveSendChatAddress(sendCmdAddr, sendChatOverride, &g_SendChatIsCdecl);
+    g_HookedSendChatRva = sendChatAddr - g_SampBase;
     BYTE bChat = 0;
     if (SafeReadByte(sendChatAddr, &bChat)) {
-        MH_STATUS sh = MH_CreateHook((void*)sendChatAddr, &Hook_SendChat, reinterpret_cast<LPVOID*>(&oSendChat));
+        MH_STATUS sh = g_SendChatIsCdecl
+            ? MH_CreateHook((void*)sendChatAddr, &Hook_SendChatCdecl, reinterpret_cast<LPVOID*>(&oSendChatCdecl))
+            : MH_CreateHook((void*)sendChatAddr, &Hook_SendChatThis,  reinterpret_cast<LPVOID*>(&oSendChatThis));
         g_SendChatHooked = (sh == MH_OK);
         char logBuf[160];
-        snprintf(logBuf, sizeof(logBuf), "SendChat Hook: addr=0x%lX firstByte=0x%02X status=%d", sendChatAddr, bChat, (int)sh);
+        snprintf(logBuf, sizeof(logBuf), "SendChat Hook: addr=0x%lX (RVA=0x%lX) cdecl=%d first=0x%02X status=%d",
+                 sendChatAddr, g_HookedSendChatRva, g_SendChatIsCdecl ? 1 : 0, bChat, (int)sh);
         WriteLog(logBuf);
     } else {
         WriteLog("ERROR: SendChat address not executable!");
