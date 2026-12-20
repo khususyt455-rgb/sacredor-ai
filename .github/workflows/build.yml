@@ -40,6 +40,10 @@ jobs:
             deps/imgui/imgui.cpp deps/imgui/imgui_draw.cpp deps/imgui/imgui_tables.cpp deps/imgui/imgui_widgets.cpp ^
             deps/imgui/backends/imgui_impl_dx9.cpp deps/imgui/backends/imgui_impl_win32.cpp ^
             deps/kiero/kiero.cpp ^
+            deps/sampapi/src/sampapi/sampapi.cpp ^
+            deps/sampapi/src/sampapi/0.3.DL-1/CChat.cpp ^
+            deps/sampapi/src/sampapi/0.3.DL-1/CInput.cpp ^
+            deps/sampapi/src/sampapi/0.3.DL-1/CGame.cpp ^
             /Fe:JGRPTranslator.asi ^
             /link winhttp.lib crypt32.lib d3d9.lib
 
