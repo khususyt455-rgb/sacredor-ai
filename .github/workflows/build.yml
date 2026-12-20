@@ -12,6 +12,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Download Dependencies (ImGui, Kiero, sampapi)
+        shell: cmd
+        run: |
+          if not exist deps mkdir deps
+          git clone --depth 1 https://github.com/ocornut/imgui.git deps/imgui
+          git clone --depth 1 https://github.com/Rebzzel/kiero.git deps/kiero
+          git clone --depth 1 https://github.com/BlastHackNet/SAMP-API.git deps/sampapi
+
       - name: Setup MSVC x86
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -20,9 +28,15 @@ jobs:
       - name: Compile JGRPTranslator.asi
         shell: cmd
         run: |
+          set SRC=src\main.cpp
+          if not exist %SRC% set SRC=main.cpp
+          if not exist %SRC% (
+            echo [ERROR] main.cpp tidak ditemukan di root maupun di folder src/
+            exit /b 1
+          )
           cl /nologo /std:c++17 /O2 /MT /LD /EHsc ^
-            /I deps/imgui /I deps/kiero /I deps/sampapi/include ^
-            src/main.cpp ^
+            /I deps/imgui /I deps/imgui/backends /I deps/kiero /I deps/sampapi/include ^
+            %SRC% ^
             deps/imgui/imgui.cpp deps/imgui/imgui_draw.cpp deps/imgui/imgui_tables.cpp deps/imgui/imgui_widgets.cpp ^
             deps/imgui/backends/imgui_impl_dx9.cpp deps/imgui/backends/imgui_impl_win32.cpp ^
             deps/kiero/kiero.cpp ^
@@ -36,3 +50,4 @@ jobs:
           path: |
             JGRPTranslator.asi
             config/JGRPTranslator.ini
+            JGRPTranslator.ini
