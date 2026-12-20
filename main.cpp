@@ -119,7 +119,6 @@ static std::string JsonUnescape(const std::string& s) {
             out += s[i];
         }
     }
-    // Trim whitespace
     size_t start = out.find_first_not_of(" \t\r\n");
     size_t end = out.find_last_not_of(" \t\r\n");
     if (start == std::string::npos) return "";
@@ -165,7 +164,6 @@ static std::string ExtractTranslatedText(const std::string& provider, const std:
     if (provider == "cloudflare") {
         return ExtractJsonStringField(json, "response");
     }
-    // OpenAI / Groq / Mistral format: choices[0].message.content
     size_t choices = json.find("\"choices\"");
     if (choices != std::string::npos) {
         return ExtractJsonStringField(json.substr(choices), "content");
@@ -593,7 +591,6 @@ static void __fastcall hkChatAddMessage(samp::CChat* thisPtr, void*, unsigned lo
 
     std::string s(text);
     if (IsServerOrSystemMessage(s)) return;
-    // Hanya terjemahkan pesan chat player yang mengandung ": " (Nama_Player: teks)
     size_t sep = s.find(": ");
     if (sep == std::string::npos || sep == 0) return;
 
@@ -867,9 +864,16 @@ static DWORD WINAPI MainThread(LPVOID) {
     input->AddCommand("npreset", CmdPreset);
     input->AddCommand("nprofil", CmdProfil);
 
+    // Helper cast pointer-to-member function ke void* untuk MSVC
+    auto toVoidPtr = [](auto pmf) -> void* {
+        void* p = nullptr;
+        memcpy(&p, &pmf, sizeof(p));
+        return p;
+    };
+
     // Pasang hook outgoing (CInput::Send) dan incoming (CChat::AddMessage)
-    void* sendAddr = (void*)&samp::CInput::Send;
-    void* chatAddr = (void*)&samp::CChat::AddMessage;
+    void* sendAddr = toVoidPtr(&samp::CInput::Send);
+    void* chatAddr = toVoidPtr(&samp::CChat::AddMessage);
     g_hookSend.Install(sendAddr, (void*)hkInputSend);
     g_hookChat.Install(chatAddr, (void*)hkChatAddMessage);
 
