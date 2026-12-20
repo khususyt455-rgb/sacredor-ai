@@ -1,55 +1,37 @@
-name: Build ASI (x86)
+name: Build JGRPTranslator ASI
 
 on:
-  workflow_dispatch:
   push:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: windows-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Download Libraries (ImGui, Kiero, SAMP-API)
-        shell: cmd
-        run: |
-          mkdir libs
-          git clone --depth 1 https://github.com/ocornut/imgui.git libs/imgui
-          git clone --depth 1 https://github.com/Rebzzel/kiero.git libs/kiero
-          git clone --depth 1 https://github.com/BlastHackNet/SAMP-API.git libs/sampapi_repo
-          xcopy /E /I /Y libs\sampapi_repo\include\sampapi libs\sampapi
 
       - name: Setup MSVC x86
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x86
 
-      - name: Compile to ASI
-        shell: cmd
+      - name: Compile JGRPTranslator.asi
         run: |
-          cl /nologo /O2 /LD /MT /std:c++17 /EHsc ^
-          /I"libs" /I"libs/imgui" /I"libs/imgui/backends" /I"libs/kiero" ^
-          main.cpp ^
-          libs/imgui/imgui.cpp ^
-          libs/imgui/imgui_draw.cpp ^
-          libs/imgui/imgui_tables.cpp ^
-          libs/imgui/imgui_widgets.cpp ^
-          libs/imgui/backends/imgui_impl_dx9.cpp ^
-          libs/imgui/backends/imgui_impl_win32.cpp ^
-          libs/kiero/kiero.cpp ^
-          libs/sampapi_repo/src/sampapi/sampapi.cpp ^
-          libs/sampapi_repo/src/sampapi/CVector.cpp ^
-          libs/sampapi_repo/src/sampapi/0.3.DL-1/CChat.cpp ^
-          libs/sampapi_repo/src/sampapi/0.3.DL-1/CInput.cpp ^
-          libs/sampapi_repo/src/sampapi/0.3.DL-1/CGame.cpp ^
-          d3d9.lib user32.lib gdi32.lib ^
-          /link /OUT:rp_mekanik.asi
+          cl /nologo /std:c++17 /O2 /MD /LD /EHsc ^
+            /I deps/imgui /I deps/kiero /I deps/sampapi/include ^
+            src/main.cpp ^
+            deps/imgui/imgui.cpp deps/imgui/imgui_draw.cpp deps/imgui/imgui_tables.cpp deps/imgui/imgui_widgets.cpp ^
+            deps/imgui/backends/imgui_impl_dx9.cpp deps/imgui/backends/imgui_impl_win32.cpp ^
+            deps/kiero/kiero.cpp ^
+            /Fe:JGRPTranslator.asi ^
+            /link winhttp.lib crypt32.lib d3d9.lib
 
-      - name: Upload ASI Artifact
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rp_mekanik
-          path: rp_mekanik.asi
+          name: JGRPTranslator-V15.00
+          path: |
+            JGRPTranslator.asi
+            config/JGRPTranslator.ini
