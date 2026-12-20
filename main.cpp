@@ -6,6 +6,7 @@
 #include <string>
 #include <sstream>
 #include <vector>
+#include <map>
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -57,7 +58,7 @@ static SampOffsets g_Offsets = {
 };
 
 // ==========================================
-// PROVIDER AI & KONFIGURASI
+// PROVIDER AI, CACHE KAPABILITAS & KONFIGURASI
 // ==========================================
 enum class ApiProvider {
     GEMINI = 0,
@@ -101,6 +102,7 @@ struct TranslateJob {
 };
 
 struct ProviderEndpoint {
+    ApiProvider provider;
     std::string name;
     std::string host;
     std::string chatPath;
@@ -108,6 +110,13 @@ struct ProviderEndpoint {
     std::string apiKey;
     std::string model;
     float temperature;
+};
+
+struct ModelCaps {
+    bool noReasoningEffort = false;
+    bool noSystemRole = false;
+    bool noTemperature = false;
+    bool useMaxCompletionTokens = false;
 };
 
 HMODULE g_hModule = nullptr;
@@ -120,6 +129,7 @@ std::atomic<bool> g_MenuOpen(false);
 std::atomic<bool> g_ImGuiInit(false);
 std::atomic<bool> g_FetchingModels(false);
 std::atomic<bool> g_ReduceVocatives(true);
+std::atomic<bool> g_FastReasoning(true);
 std::atomic<bool> g_EchoResult(false);
 std::atomic<bool> g_SendOriginalOnFail(false);
 std::atomic<TranslateStyle> g_CurrentStyle(TranslateStyle::OFF);
@@ -131,6 +141,9 @@ std::mutex g_JobMutex;
 std::condition_variable g_JobCv;
 std::queue<TranslateJob> g_JobQueue;
 
+std::mutex g_CapsMutex;
+std::map<std::string, ModelCaps> g_ModelCapsCache;
+
 std::mutex g_ConfigMutex;
 ApiProvider g_Provider = ApiProvider::GEMINI;
 std::string g_ApiKey = "MASUKKAN_API_KEY_ANDA_DISINI";
@@ -140,7 +153,9 @@ std::string g_CustomChatPath = "/v1/chat/completions";
 std::string g_CustomModelsPath = "/v1/models";
 float g_Temperature = 0.25f;
 std::string g_LastStatus = "Siap. Pilih provider, isi API key, lalu Ambil Daftar Model.";
-std::vector<std::string> g_FetchedModels;
+std::vector<std::string> g_FilteredModels;
+std::vector<std::string> g_AllFetchedModels;
+std::string g_PendingAutoModel; // diisi worker thread, diaplikasikan UI thread
 
 // Buffer khusus UI (hanya diakses dari thread render / inisialisasi)
 int  g_UiProviderIdx = 0;
@@ -151,6 +166,7 @@ char g_CustomChatPathBuf[128] = { 0 };
 char g_CustomModelsPathBuf[128] = { 0 };
 float g_UiTemp = 0.25f;
 bool g_ShowKey = false;
+bool g_ShowAllModels = false;
 
 std::mutex g_HistoryMutex;
 std::vector<std::string> g_RecentOutputs; // 5 output chat terakhir untuk anti-spam panggilan
@@ -440,7 +456,6 @@ ApiProvider ParseProviderName(const std::string& raw, const std::string& apiKeyH
     if (low == "mistral")                   return ApiProvider::MISTRAL;
     if (low == "custom")                    return ApiProvider::CUSTOM;
 
-    // Auto-deteksi dari prefix API key jika baris Provider kosong/lama
     if (apiKeyHint.rfind("gsk_", 0) == 0)   return ApiProvider::GROQ;
     if (apiKeyHint.rfind("AIza", 0) == 0)   return ApiProvider::GEMINI;
     if (apiKeyHint.rfind("sk-or-", 0) == 0) return ApiProvider::OPENROUTER;
@@ -450,6 +465,7 @@ ApiProvider ParseProviderName(const std::string& raw, const std::string& apiKeyH
 
 void FillEndpointForProvider(ApiProvider p, const std::string& customHost, const std::string& customChat,
                              const std::string& customModels, ProviderEndpoint* out) {
+    out->provider = p;
     out->name = GetProviderName(p);
     switch (p) {
         case ApiProvider::GEMINI:
@@ -493,6 +509,20 @@ ProviderEndpoint SnapshotConfig() {
     ep.model = g_Model;
     ep.temperature = std::clamp(g_Temperature, 0.0f, 1.0f);
     return ep;
+}
+
+ModelCaps GetModelCaps(const ProviderEndpoint& ep) {
+    std::string key = ep.name + "|" + ep.model;
+    std::lock_guard<std::mutex> lock(g_CapsMutex);
+    auto it = g_ModelCapsCache.find(key);
+    if (it != g_ModelCapsCache.end()) return it->second;
+    return ModelCaps{};
+}
+
+void SaveModelCaps(const ProviderEndpoint& ep, const ModelCaps& caps) {
+    std::string key = ep.name + "|" + ep.model;
+    std::lock_guard<std::mutex> lock(g_CapsMutex);
+    g_ModelCapsCache[key] = caps;
 }
 
 bool IsWordChar(char c) {
@@ -591,6 +621,7 @@ void SaveConfig() {
     WritePrivateProfileStringA("Config", "ApiKey", apiKey.c_str(), g_IniPath.c_str());
     WritePrivateProfileStringA("Config", "Model", model.c_str(), g_IniPath.c_str());
     WritePrivateProfileStringA("Config", "Temperature", tempBuf, g_IniPath.c_str());
+    WritePrivateProfileStringA("Config", "FastReasoning", g_FastReasoning.load() ? "1" : "0", g_IniPath.c_str());
     WritePrivateProfileStringA("Config", "ReduceVocatives", g_ReduceVocatives.load() ? "1" : "0", g_IniPath.c_str());
     WritePrivateProfileStringA("Config", "EchoResult", g_EchoResult.load() ? "1" : "0", g_IniPath.c_str());
     WritePrivateProfileStringA("Config", "SendOriginalOnFail", g_SendOriginalOnFail.load() ? "1" : "0", g_IniPath.c_str());
@@ -609,6 +640,7 @@ void LoadConfig(DWORD* outSendChatOverride) {
         WritePrivateProfileStringA("Config", "ApiKey", g_ApiKey.c_str(), g_IniPath.c_str());
         WritePrivateProfileStringA("Config", "Model", "", g_IniPath.c_str());
         WritePrivateProfileStringA("Config", "Temperature", "0.25", g_IniPath.c_str());
+        WritePrivateProfileStringA("Config", "FastReasoning", "1", g_IniPath.c_str());
         WritePrivateProfileStringA("Config", "ReduceVocatives", "1", g_IniPath.c_str());
         WritePrivateProfileStringA("Config", "EchoResult", "0", g_IniPath.c_str());
         WritePrivateProfileStringA("Config", "SendOriginalOnFail", "0", g_IniPath.c_str());
@@ -636,6 +668,7 @@ void LoadConfig(DWORD* outSendChatOverride) {
     GetPrivateProfileStringA("Config", "CustomChatPath", "/v1/chat/completions", cChatBuf, sizeof(cChatBuf), g_IniPath.c_str());
     GetPrivateProfileStringA("Config", "CustomModelsPath", "/v1/models", cModelsBuf, sizeof(cModelsBuf), g_IniPath.c_str());
 
+    g_FastReasoning.store(GetPrivateProfileIntA("Config", "FastReasoning", 1, g_IniPath.c_str()) != 0);
     g_ReduceVocatives.store(GetPrivateProfileIntA("Config", "ReduceVocatives", 1, g_IniPath.c_str()) != 0);
     g_EchoResult.store(GetPrivateProfileIntA("Config", "EchoResult", 0, g_IniPath.c_str()) != 0);
     g_SendOriginalOnFail.store(GetPrivateProfileIntA("Config", "SendOriginalOnFail", 0, g_IniPath.c_str()) != 0);
@@ -861,7 +894,6 @@ std::string NormalizeForSamp(const std::string& input) {
     return out;
 }
 
-// Potong rapi di batas kata (tidak memotong kata di tengah) jika > maxLen
 std::string SmartTrimToLimit(std::string s, size_t maxLen) {
     s = StripThinkTags(s);
     s = CollapseSpaces(NormalizeForSamp(s));
@@ -1006,7 +1038,7 @@ std::string GetStylePrompt(TranslateStyle style, const char* rpPrefix, bool redu
 }
 
 // ==========================================
-// JSON & HTTP CLIENT (MULTI-PROVIDER OPENAI-COMPAT)
+// JSON PARSER & MODEL RANKING
 // ==========================================
 std::string EscapeJson(const std::string& s) {
     std::ostringstream o;
@@ -1035,31 +1067,47 @@ int HexVal(char c) {
     return -1;
 }
 
-std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, const char* key, size_t* outEndPos = nullptr, int depth = 0) {
-    if (depth > 2) return "";
-    std::string pattern = std::string("\"") + key + "\"";
-    size_t pos = json.find(pattern, startPos);
-    if (pos == std::string::npos) return "";
-    pos = json.find(':', pos + pattern.size());
-    if (pos == std::string::npos) return "";
-    pos++;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) pos++;
-    if (pos >= json.size()) return "";
+size_t SkipJsonWs(const std::string& json, size_t pos, size_t endPos) {
+    while (pos < endPos && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) pos++;
+    return pos;
+}
 
-    if (json[pos] == '[') {
-        size_t closeBracket = json.find(']', pos);
-        if (closeBracket == std::string::npos) return "";
-        size_t textKey = json.find("\"text\"", pos);
-        if (textKey == std::string::npos || textKey > closeBracket) return "";
-        return ExtractJsonStringAfter(json, textKey, "text", outEndPos, depth + 1);
+size_t SkipJsonString(const std::string& json, size_t quotePos) {
+    if (quotePos >= json.size() || json[quotePos] != '"') return quotePos;
+    bool esc = false;
+    for (size_t i = quotePos + 1; i < json.size(); ++i) {
+        if (esc) { esc = false; continue; }
+        if (json[i] == '\\') { esc = true; continue; }
+        if (json[i] == '"') return i + 1;
     }
+    return json.size();
+}
 
-    if (json[pos] != '"') return "";
-    pos++;
+size_t FindMatchingDelim(const std::string& json, size_t openPos, char openCh, char closeCh) {
+    if (openPos >= json.size() || json[openPos] != openCh) return std::string::npos;
+    int depth = 0;
+    for (size_t i = openPos; i < json.size(); ++i) {
+        char c = json[i];
+        if (c == '"') {
+            i = SkipJsonString(json, i);
+            if (i == 0) break;
+            --i;
+            continue;
+        }
+        if (c == openCh) depth++;
+        else if (c == closeCh) {
+            depth--;
+            if (depth == 0) return i;
+        }
+    }
+    return std::string::npos;
+}
 
+std::string DecodeJsonStringAt(const std::string& json, size_t quotePos, size_t* outNextPos = nullptr) {
+    if (quotePos >= json.size() || json[quotePos] != '"') return "";
     std::string out;
     bool escaped = false;
-    size_t i = pos;
+    size_t i = quotePos + 1;
     for (; i < json.size(); ++i) {
         char c = json[i];
         if (escaped) {
@@ -1087,15 +1135,215 @@ std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, con
         } else if (c == '\\') {
             escaped = true;
         } else if (c == '"') {
-            if (outEndPos) *outEndPos = i + 1;
-            break;
+            if (outNextPos) *outNextPos = i + 1;
+            return out;
         } else {
             out.push_back(c);
         }
     }
+    if (outNextPos) *outNextPos = json.size();
     return out;
 }
 
+std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, const char* key, size_t* outEndPos = nullptr) {
+    std::string pattern = std::string("\"") + key + "\"";
+    size_t pos = json.find(pattern, startPos);
+    if (pos == std::string::npos) return "";
+    pos = json.find(':', pos + pattern.size());
+    if (pos == std::string::npos) return "";
+    pos = SkipJsonWs(json, pos + 1, json.size());
+    if (pos >= json.size() || json[pos] != '"') return "";
+    return DecodeJsonStringAt(json, pos, outEndPos);
+}
+
+// Cari value posisi milik key di level teratas suatu JSON object { ... }
+size_t FindTopLevelKeyValuePos(const std::string& json, size_t objStart, size_t objEnd, const char* targetKey) {
+    size_t i = objStart + 1;
+    while (i < objEnd) {
+        i = SkipJsonWs(json, i, objEnd);
+        if (i >= objEnd || json[i] == '}') break;
+        if (json[i] == ',') { i++; continue; }
+        if (json[i] != '"') { i++; continue; }
+
+        size_t afterKey = 0;
+        std::string key = DecodeJsonStringAt(json, i, &afterKey);
+        i = SkipJsonWs(json, afterKey, objEnd);
+        if (i >= objEnd || json[i] != ':') break;
+        i = SkipJsonWs(json, i + 1, objEnd);
+        if (i >= objEnd) break;
+
+        if (key == targetKey) return i;
+
+        char ch = json[i];
+        if (ch == '"') i = SkipJsonString(json, i);
+        else if (ch == '{') {
+            size_t end = FindMatchingDelim(json, i, '{', '}');
+            i = (end == std::string::npos) ? objEnd : (end + 1);
+        } else if (ch == '[') {
+            size_t end = FindMatchingDelim(json, i, '[', ']');
+            i = (end == std::string::npos) ? objEnd : (end + 1);
+        } else {
+            while (i < objEnd && json[i] != ',' && json[i] != '}') i++;
+        }
+    }
+    return std::string::npos;
+}
+
+std::string ExtractMessageContent(const std::string& json, size_t choicesPos, std::string* outFinishReason) {
+    if (outFinishReason) outFinishReason->clear();
+    size_t arrPos = json.find('[', choicesPos);
+    if (arrPos == std::string::npos) return "";
+    size_t firstObj = json.find('{', arrPos);
+    if (firstObj == std::string::npos) return "";
+    size_t firstObjEnd = FindMatchingDelim(json, firstObj, '{', '}');
+    if (firstObjEnd == std::string::npos) return "";
+
+    if (outFinishReason) {
+        size_t frPos = FindTopLevelKeyValuePos(json, firstObj, firstObjEnd, "finish_reason");
+        if (frPos != std::string::npos && json[frPos] == '"') {
+            *outFinishReason = DecodeJsonStringAt(json, frPos, nullptr);
+        }
+    }
+
+    size_t msgPos = FindTopLevelKeyValuePos(json, firstObj, firstObjEnd, "message");
+    if (msgPos == std::string::npos || json[msgPos] != '{') return "";
+    size_t msgEnd = FindMatchingDelim(json, msgPos, '{', '}');
+    if (msgEnd == std::string::npos) return "";
+
+    size_t contentPos = FindTopLevelKeyValuePos(json, msgPos, msgEnd, "content");
+    if (contentPos == std::string::npos) return "";
+
+    if (json[contentPos] == '"') {
+        return DecodeJsonStringAt(json, contentPos, nullptr);
+    }
+    if (json[contentPos] == '[') {
+        size_t cArrEnd = FindMatchingDelim(json, contentPos, '[', ']');
+        if (cArrEnd == std::string::npos) return "";
+        std::string combined;
+        size_t p = contentPos + 1;
+        while (p < cArrEnd) {
+            p = SkipJsonWs(json, p, cArrEnd);
+            if (p >= cArrEnd || json[p] == ']') break;
+            if (json[p] == ',') { p++; continue; }
+            if (json[p] == '{') {
+                size_t partEnd = FindMatchingDelim(json, p, '{', '}');
+                if (partEnd == std::string::npos) break;
+                size_t thoughtPos = FindTopLevelKeyValuePos(json, p, partEnd, "thought");
+                bool isThought = (thoughtPos != std::string::npos && json.compare(thoughtPos, 4, "true") == 0);
+                if (!isThought) {
+                    size_t textPos = FindTopLevelKeyValuePos(json, p, partEnd, "text");
+                    if (textPos != std::string::npos && json[textPos] == '"') {
+                        std::string t = DecodeJsonStringAt(json, textPos, nullptr);
+                        if (!t.empty()) {
+                            if (!combined.empty()) combined.push_back(' ');
+                            combined += t;
+                        }
+                    }
+                }
+                p = partEnd + 1;
+            } else {
+                p++;
+            }
+        }
+        return combined;
+    }
+    return "";
+}
+
+bool IsHiddenModel(const std::string& id) {
+    std::string low = ToLowerSafe(id);
+    static const char* kHiddenSubstr[] = {
+        "whisper", "tts", "orpheus", "playai", "guard",
+        "embedding", "imagen", "veo", "dall-e", "moderation",
+        "transcribe", "realtime", "audio", "sora", "aqa",
+        "antigravity", "deep-research", "computer-use",
+        "-image", "-live", "nano-banana", "lyria", "genie",
+        "robotics", "decision", "omni-", "native-audio"
+    };
+    for (const char* pat : kHiddenSubstr) {
+        if (low.find(pat) != std::string::npos) return true;
+    }
+    if (low == "gemini-2.5-flash") return true;
+    return false;
+}
+
+int ScoreModelForTranslate(const std::string& id) {
+    std::string low = ToLowerSafe(id);
+    if (low == "gemini-3.5-flash-lite")         return 1000;
+    if (low == "gemini-flash-lite-latest")      return 960;
+    if (low == "gemini-3.5-flash")              return 940;
+    if (low == "gemini-3.8-flash")              return 920;
+    if (low == "gemini-flash-latest")           return 900;
+    if (low == "gemini-3.7-flash")              return 880;
+    if (low == "gemini-3.6-flash")              return 870;
+    if (low == "gemini-4-hydrogen")             return 860;
+    if (low == "gemini-helium")                 return 850;
+    if (low == "gemini-4-helium")               return 845;
+    if (low == "gemma-4-31b-it")                return 830;
+    if (low == "gemma-4-26b-a4b-it")            return 820;
+    if (low == "llama-3.3-70b-versatile")       return 815;
+    if (low == "openai/gpt-oss-120b")           return 805;
+    if (low == "gemini-3.1-flash-lite")         return 790;
+    if (low == "gemini-3.1-flash-lite-preview") return 780;
+    if (low == "gemini-3-flash-preview")        return 760;
+    if (low == "gemini-4-carbon")               return 720;
+    if (low == "gemini-4-argon")                return 710;
+    if (low == "gemini-4-neon")                 return 700;
+    if (low == "gemini-3.1-pro-preview")        return 680;
+    if (low == "gemini-pro-latest")             return 670;
+    if (low == "mistral-small-latest")          return 660;
+    if (low == "openrouter/free")               return 650;
+    if (low.find("flash-lite") != std::string::npos) return 600;
+    if (low.find("flash") != std::string::npos && low.find("2.5") == std::string::npos) return 550;
+    if (low.find("gemma-4") != std::string::npos) return 540;
+    if (low.find("gpt-") != std::string::npos) return 520;
+    if (low.find("llama-3.3") != std::string::npos) return 510;
+    if (low.find("qwen") != std::string::npos) return 500;
+    if (low.find("gemini-2.5") != std::string::npos) return 50;
+    if (IsHiddenModel(id)) return -100;
+    return 200;
+}
+
+void ParseAndRankModels(const std::string& json, std::vector<std::string>* outFiltered, std::vector<std::string>* outAll) {
+    outFiltered->clear();
+    outAll->clear();
+
+    size_t searchPos = json.find("\"data\"");
+    if (searchPos == std::string::npos) searchPos = 0;
+
+    while (searchPos < json.size()) {
+        size_t nextPos = 0;
+        std::string id = SanitizeToken(ExtractJsonStringAfter(json, searchPos, "id", &nextPos));
+        if (nextPos == 0 || id.empty()) break;
+        searchPos = nextPos;
+
+        if (id.rfind("models/", 0) == 0) {
+            id = id.substr(7);
+        }
+
+        std::string lower = ToLowerSafe(id);
+        if (lower == "list" || lower == "model") continue;
+        if (std::find(outAll->begin(), outAll->end(), id) != outAll->end()) continue;
+
+        outAll->push_back(id);
+        if (!IsHiddenModel(id)) {
+            outFiltered->push_back(id);
+        }
+    }
+
+    auto cmp = [](const std::string& a, const std::string& b) {
+        int sa = ScoreModelForTranslate(a);
+        int sb = ScoreModelForTranslate(b);
+        if (sa != sb) return sa > sb;
+        return a < b;
+    };
+    std::sort(outFiltered->begin(), outFiltered->end(), cmp);
+    std::sort(outAll->begin(), outAll->end(), cmp);
+}
+
+// ==========================================
+// HTTP CLIENT (WINHTTP + TLS 1.2/1.3 + TIMEOUT 30s)
+// ==========================================
 bool PerformApiHttp(const ProviderEndpoint& ep, const wchar_t* method, const std::string& path,
                     const std::string& body, DWORD* outStatus, DWORD* outErr, std::string* outResponse) {
     *outStatus = 0;
@@ -1107,7 +1355,7 @@ bool PerformApiHttp(const ProviderEndpoint& ep, const wchar_t* method, const std
         return false;
     }
 
-    HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 SAMPAutoTranslate/2.4",
+    HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 SAMPAutoTranslate/2.5",
                                      WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME,
                                      WINHTTP_NO_PROXY_BYPASS, 0);
@@ -1118,7 +1366,8 @@ bool PerformApiHttp(const ProviderEndpoint& ep, const wchar_t* method, const std
         protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
     }
-    WinHttpSetTimeouts(hSession, 6000, 6000, 6000, 12000);
+    // Resolve 8s, Connect 8s, Send 10s, Receive 30s (menghindari err=12002)
+    WinHttpSetTimeouts(hSession, 8000, 8000, 10000, 30000);
 
     std::wstring wHost = ToWide(ep.host);
     HINTERNET hConnect = WinHttpConnect(hSession, wHost.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -1168,52 +1417,6 @@ bool PerformApiHttp(const ProviderEndpoint& ep, const wchar_t* method, const std
     return (*outStatus != 0);
 }
 
-std::vector<std::string> ParseModelIds(const std::string& json) {
-    std::vector<std::string> primary, other;
-    size_t searchPos = json.find("\"data\"");
-    if (searchPos == std::string::npos) searchPos = 0;
-
-    while (searchPos < json.size()) {
-        size_t nextPos = 0;
-        std::string id = SanitizeToken(ExtractJsonStringAfter(json, searchPos, "id", &nextPos));
-        if (nextPos == 0 || id.empty()) break;
-        searchPos = nextPos;
-
-        // Gemini OpenAI-compat kadang mengembalikan "models/..."
-        if (id.rfind("models/", 0) == 0) {
-            id = id.substr(7);
-        }
-
-        std::string lower = ToLowerSafe(id);
-        if (lower == "list" || lower == "model") continue;
-        if (std::find(primary.begin(), primary.end(), id) != primary.end() ||
-            std::find(other.begin(), other.end(), id) != other.end()) continue;
-
-        bool nonChat = (lower.find("whisper") != std::string::npos ||
-                        lower.find("tts") != std::string::npos ||
-                        lower.find("orpheus") != std::string::npos ||
-                        lower.find("playai") != std::string::npos ||
-                        lower.find("guard") != std::string::npos ||
-                        lower.find("embedding") != std::string::npos ||
-                        lower.find("imagen") != std::string::npos ||
-                        lower.find("veo") != std::string::npos ||
-                        lower.find("dall-e") != std::string::npos ||
-                        lower.find("moderation") != std::string::npos ||
-                        lower.find("transcribe") != std::string::npos ||
-                        lower.find("realtime") != std::string::npos ||
-                        lower.find("audio") != std::string::npos ||
-                        lower.find("sora") != std::string::npos ||
-                        lower.find("aqa") != std::string::npos);
-        if (nonChat) other.push_back(id);
-        else primary.push_back(id);
-    }
-
-    std::sort(primary.begin(), primary.end());
-    std::sort(other.begin(), other.end());
-    primary.insert(primary.end(), other.begin(), other.end());
-    return primary;
-}
-
 void FetchModelsAsync(ProviderEndpoint ep) {
     if (g_FetchingModels.exchange(true)) return;
 
@@ -1252,28 +1455,86 @@ void FetchModelsAsync(ProviderEndpoint ep) {
             return;
         }
 
-        std::vector<std::string> models = ParseModelIds(response);
-        if (models.empty()) {
+        std::vector<std::string> filtered, all;
+        ParseAndRankModels(response, &filtered, &all);
+        if (all.empty()) {
             WriteLog(ep.name + " /models HTTP 200 tetapi daftar model kosong.");
             SetLastStatus("Tidak ada model ditemukan untuk API key ini.");
             EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] Daftar model kosong untuk API key ini.");
             return;
         }
 
-        std::string joined;
-        for (size_t i = 0; i < models.size(); ++i) {
-            if (i > 0) joined += ", ";
-            joined += models[i];
+        std::string autoPick;
+        bool currentValid = !ep.model.empty() &&
+                            (std::find(filtered.begin(), filtered.end(), ep.model) != filtered.end());
+        if (!currentValid) {
+            autoPick = !filtered.empty() ? filtered[0] : all[0];
         }
-        WriteLog(ep.name + " models (" + std::to_string(models.size()) + "): " + joined);
+
+        std::string logPreview;
+        size_t logCount = std::min<size_t>(filtered.empty() ? all.size() : filtered.size(), 12);
+        const auto& src = filtered.empty() ? all : filtered;
+        for (size_t i = 0; i < logCount; ++i) {
+            if (i > 0) logPreview += ", ";
+            logPreview += src[i];
+        }
+        WriteLog(ep.name + " models: total=" + std::to_string(all.size()) +
+                 " chat=" + std::to_string(filtered.size()) +
+                 " top=[" + logPreview + "]" +
+                 (autoPick.empty() ? "" : (" autoPick=" + autoPick)));
 
         {
             std::lock_guard<std::mutex> lock(g_ConfigMutex);
-            g_FetchedModels = models;
-            g_LastStatus = ep.name + ": ditemukan " + std::to_string(models.size()) + " model! Pilih lalu klik Simpan.";
+            g_FilteredModels = filtered;
+            g_AllFetchedModels = all;
+            if (!autoPick.empty()) {
+                g_PendingAutoModel = autoPick;
+                g_Model = autoPick;
+                g_LastStatus = ep.name + ": " + std::to_string(filtered.size()) + " model chat siap! Auto-pilih: " + autoPick + " (klik Simpan).";
+            } else {
+                g_LastStatus = ep.name + ": " + std::to_string(filtered.size()) + " model chat siap! Pilih lalu klik Simpan.";
+            }
         }
-        EnqueueLocalMsg(0xFF00FF00, "[ATranslate] " + ep.name + ": berhasil ambil " + std::to_string(models.size()) + " model. Pilih di /tmenu!");
+        std::string msg = "[ATranslate] " + ep.name + ": " + std::to_string(filtered.size()) + " model chat siap.";
+        if (!autoPick.empty()) msg += " Auto-pilih: " + autoPick;
+        EnqueueLocalMsg(0xFF00FF00, msg);
     }).detach();
+}
+
+std::string BuildChatJsonBody(const ProviderEndpoint& ep, const std::string& sysPrompt, const std::string& input,
+                              const ModelCaps& caps, int maxTokens, bool sendReasoningLow) {
+    std::string body = R"({"model":")" + EscapeJson(ep.model) + R"(","messages":[)";
+    if (!caps.noSystemRole) {
+        body += R"({"role":"system","content":")" + EscapeJson(sysPrompt) + R"("},{"role":"user","content":")" + EscapeJson(input) + R"("})";
+    } else {
+        std::string merged = sysPrompt + "\n\nInput:\n" + input;
+        body += R"({"role":"user","content":")" + EscapeJson(merged) + R"("})";
+    }
+    body += "]";
+
+    if (!caps.noTemperature) {
+        char tempBuf[16];
+        snprintf(tempBuf, sizeof(tempBuf), "%.2f", std::clamp(ep.temperature, 0.0f, 1.0f));
+        body += R"(,"temperature":)";
+        body += tempBuf;
+    }
+
+    if (caps.useMaxCompletionTokens) {
+        body += R"(,"max_completion_tokens":)" + std::to_string(maxTokens);
+    } else {
+        body += R"(,"max_tokens":)" + std::to_string(maxTokens);
+    }
+
+    bool allowReasoningField = (ep.provider == ApiProvider::GEMINI ||
+                                ep.provider == ApiProvider::OPENAI ||
+                                ep.provider == ApiProvider::GROQ ||
+                                ep.provider == ApiProvider::OPENROUTER);
+    if (sendReasoningLow && allowReasoningField && !caps.noReasoningEffort) {
+        body += R"(,"reasoning_effort":"low")";
+    }
+
+    body += "}";
+    return body;
 }
 
 std::string TranslateWithEndpoint(const ProviderEndpoint& ep, const std::string& input, TranslateStyle style,
@@ -1299,28 +1560,80 @@ std::string TranslateWithEndpoint(const ProviderEndpoint& ep, const std::string&
     bool reduceVoc = g_ReduceVocatives.load();
     bool isRpCmd = (rpPrefix && rpPrefix[0] != '\0');
     std::vector<std::string> banned = (reduceVoc && !isRpCmd) ? GetRecentBannedVocatives() : std::vector<std::string>();
-
     std::string sysPrompt = GetStylePrompt(style, rpPrefix, reduceVoc, banned, maxLen);
-    char tempBuf[16];
-    snprintf(tempBuf, sizeof(tempBuf), "%.2f", std::clamp(ep.temperature, 0.0f, 1.0f));
 
-    std::string body = R"({"model":")" + EscapeJson(ep.model) +
-        R"(","messages":[{"role":"system","content":")" + EscapeJson(sysPrompt) +
-        R"("},{"role":"user","content":")" + EscapeJson(input) +
-        R"("}],"temperature":)" + tempBuf + R"(,"max_tokens":400})";
+    ModelCaps caps = GetModelCaps(ep);
+    bool capsChanged = false;
+    bool useReasoningLow = g_FastReasoning.load();
+    int maxTokens = 2048;
 
     DWORD statusCode = 0, lastErr = 0;
     std::string response;
-    PerformApiHttp(ep, L"POST", ep.chatPath, body, &statusCode, &lastErr, &response);
+    std::string rawContent;
+    std::string finishReason;
+
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        std::string body = BuildChatJsonBody(ep, sysPrompt, input, caps, maxTokens, useReasoningLow);
+        PerformApiHttp(ep, L"POST", ep.chatPath, body, &statusCode, &lastErr, &response);
+
+        if (statusCode == 400) {
+            std::string apiErr = ExtractJsonStringAfter(response, 0, "message");
+            std::string errLow = ToLowerSafe(apiErr + " " + response.substr(0, 300));
+            bool retried = false;
+
+            if (!caps.noReasoningEffort && useReasoningLow && errLow.find("reasoning") != std::string::npos) {
+                caps.noReasoningEffort = true;
+                capsChanged = true;
+                retried = true;
+                WriteLog("[" + ep.name + " | " + ep.model + "] Auto-retry: disable reasoning_effort");
+            } else if (!caps.noSystemRole && (errLow.find("developer instruction") != std::string::npos || errLow.find("system role") != std::string::npos)) {
+                caps.noSystemRole = true;
+                capsChanged = true;
+                retried = true;
+                WriteLog("[" + ep.name + " | " + ep.model + "] Auto-retry: merge system prompt ke user");
+            } else if (!caps.useMaxCompletionTokens && errLow.find("max_completion_tokens") != std::string::npos) {
+                caps.useMaxCompletionTokens = true;
+                capsChanged = true;
+                retried = true;
+                WriteLog("[" + ep.name + " | " + ep.model + "] Auto-retry: pakai max_completion_tokens");
+            } else if (!caps.noTemperature && errLow.find("temperature") != std::string::npos) {
+                caps.noTemperature = true;
+                capsChanged = true;
+                retried = true;
+                WriteLog("[" + ep.name + " | " + ep.model + "] Auto-retry: hapus parameter temperature");
+            }
+            if (retried) continue;
+            break;
+        }
+
+        if (statusCode == 200) {
+            size_t choicesPos = response.find("\"choices\"");
+            if (choicesPos == std::string::npos) break;
+            rawContent = ExtractMessageContent(response, choicesPos, &finishReason);
+            if (rawContent.empty() && finishReason == "length" && maxTokens < 4096) {
+                maxTokens = 4096;
+                WriteLog("[" + ep.name + " | " + ep.model + "] content kosong (finish_reason=length), retry max_tokens=4096");
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+
+    if (capsChanged) {
+        SaveModelCaps(ep, caps);
+    }
 
     if (statusCode != 200) {
         std::string apiErr = ExtractJsonStringAfter(response, 0, "message");
         if (apiErr.empty() && !response.empty()) apiErr = SmartTrimToLimit(response, 100);
-        char errLog[320];
+        char errLog[384];
         if (statusCode == 0) {
-            snprintf(errLog, sizeof(errLog), "%s HTTP gagal (winhttp err=%lu) cek koneksi/firewall/TLS.", ep.name.c_str(), lastErr);
+            snprintf(errLog, sizeof(errLog), "%s | %s HTTP gagal (winhttp err=%lu) cek koneksi/firewall/TLS.",
+                     ep.name.c_str(), ep.model.c_str(), lastErr);
         } else {
-            snprintf(errLog, sizeof(errLog), "%s HTTP %lu: %s", ep.name.c_str(), statusCode,
+            snprintf(errLog, sizeof(errLog), "%s | %s HTTP %lu: %s",
+                     ep.name.c_str(), ep.model.c_str(), statusCode,
                      apiErr.empty() ? "unknown error" : apiErr.c_str());
         }
         WriteLog(errLog);
@@ -1332,16 +1645,13 @@ std::string TranslateWithEndpoint(const ProviderEndpoint& ep, const std::string&
     }
 
     size_t choicesPos = response.find("\"choices\"");
-    size_t msgPos = (choicesPos != std::string::npos) ? response.find("\"message\"", choicesPos) : std::string::npos;
-    if (msgPos == std::string::npos) {
-        WriteLog(ep.name + " HTTP 200 tapi choices/message tidak ditemukan: " + response.substr(0, 200));
+    if (choicesPos == std::string::npos) {
+        WriteLog("[" + ep.name + " | " + ep.model + "] HTTP 200 tanpa choices: " + SmartTrimToLimit(response, 260));
         SetLastStatus("Error: Format JSON API tidak sesuai.");
         return "";
     }
 
-    std::string rawContent = ExtractJsonStringAfter(response, msgPos, "content");
     std::string translated = SmartTrimToLimit(rawContent, maxLen);
-
     if (isRpCmd) {
         std::string pfxLower = ToLowerSafe(Trim(rpPrefix));
         std::string transLower = ToLowerSafe(translated);
@@ -1351,13 +1661,18 @@ std::string TranslateWithEndpoint(const ProviderEndpoint& ep, const std::string&
     }
 
     if (translated.empty()) {
-        WriteLog(ep.name + " HTTP 200 tapi content kosong.");
-        SetLastStatus("Error: Hasil translate kosong (coba ganti model).");
+        std::string snippet = SmartTrimToLimit(response, 280);
+        std::string logMsg = "[" + ep.name + " | " + ep.model + "] HTTP 200 content kosong" +
+                             (finishReason.empty() ? "" : (" (finish_reason=" + finishReason + ")")) +
+                             " raw=" + snippet;
+        WriteLog(logMsg);
+        SetLastStatus("Content kosong (" + ep.model + "). Coba gemini-3.5-flash-lite atau cek log.");
+        EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] Content kosong dari " + ep.model + " (cek AutoTranslate.log).");
         return "";
     }
 
     if (outSuccess) *outSuccess = true;
-    SetLastStatus("Terkirim (" + ep.name + "): " + translated);
+    SetLastStatus("OK (" + ep.model + "): " + translated);
     return translated;
 }
 
@@ -1389,8 +1704,8 @@ void TranslateWorkerLoop() {
 
         if (job.isTest) {
             if (ok) {
-                WriteLog("[TEST OK] " + job.origText + " -> " + translated);
-                EnqueueLocalMsg(0xFF00FF00, "[ATranslate TES " + ep.name + " - " + GetStyleName(job.style) + "] " + translated);
+                WriteLog("[TEST OK | " + ep.name + " | " + ep.model + "] " + job.origText + " -> " + translated);
+                EnqueueLocalMsg(0xFF00FF00, "[TES " + GetStyleName(job.style) + "] " + translated);
             }
             continue;
         }
@@ -1594,10 +1909,20 @@ void ApplyUiConfigToRuntime() {
 void RenderTranslateMenu() {
     std::vector<std::string> modelsCopy;
     std::string statusCopy;
+    std::string autoPick;
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
-        modelsCopy = g_FetchedModels;
+        if (!g_PendingAutoModel.empty()) {
+            autoPick = g_PendingAutoModel;
+            g_PendingAutoModel.clear();
+        }
+        modelsCopy = g_ShowAllModels ? g_AllFetchedModels : g_FilteredModels;
+        if (modelsCopy.empty() && !g_AllFetchedModels.empty()) modelsCopy = g_AllFetchedModels;
         statusCopy = g_LastStatus;
+    }
+
+    if (!autoPick.empty()) {
+        strncpy_s(g_ModelBuf, autoPick.c_str(), sizeof(g_ModelBuf) - 1);
     }
 
     static const char* kProviderItems[] = {
@@ -1605,8 +1930,8 @@ void RenderTranslateMenu() {
     };
 
     bool open = true;
-    ImGui::SetNextWindowSize(ImVec2(430, 595), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Auto-Translate v2.4 (/tmenu)", &open, ImGuiWindowFlags_NoCollapse)) {
+    ImGui::SetNextWindowSize(ImVec2(440, 645), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Auto-Translate v2.5 (/tmenu)", &open, ImGuiWindowFlags_NoCollapse)) {
         TranslateStyle cur = g_CurrentStyle.load();
         ImGui::Text("Mode Aktif : %s", GetStyleName(cur).c_str());
         ImGui::Text("SA-MP      : %s | CODSMP: %s | Addon: %s",
@@ -1615,15 +1940,19 @@ void RenderTranslateMenu() {
                     g_HasSampAddon ? "ON" : "NO");
         ImGui::Separator();
 
-        if (ImGui::Button("OFF", ImVec2(-1, 23)))      SetMode(TranslateStyle::OFF, "menu");
-        if (ImGui::Button("Gangster", ImVec2(-1, 23))) SetMode(TranslateStyle::GANGSTER, "menu");
-        if (ImGui::Button("Formal", ImVec2(-1, 23)))   SetMode(TranslateStyle::FORMAL, "menu");
-        if (ImGui::Button("Biker", ImVec2(-1, 23)))    SetMode(TranslateStyle::BIKER, "menu");
-        if (ImGui::Button("Faction", ImVec2(-1, 23)))  SetMode(TranslateStyle::FACTION, "menu");
+        if (ImGui::Button("OFF", ImVec2(-1, 22)))      SetMode(TranslateStyle::OFF, "menu");
+        if (ImGui::Button("Gangster", ImVec2(-1, 22))) SetMode(TranslateStyle::GANGSTER, "menu");
+        if (ImGui::Button("Formal", ImVec2(-1, 22)))   SetMode(TranslateStyle::FORMAL, "menu");
+        if (ImGui::Button("Biker", ImVec2(-1, 22)))    SetMode(TranslateStyle::BIKER, "menu");
+        if (ImGui::Button("Faction", ImVec2(-1, 22)))  SetMode(TranslateStyle::FACTION, "menu");
 
         bool reduceVoc = g_ReduceVocatives.load();
         if (ImGui::Checkbox("Minimalkan panggilan (anti homie/dawg)", &reduceVoc)) {
             g_ReduceVocatives.store(reduceVoc);
+        }
+        bool fastReason = g_FastReasoning.load();
+        if (ImGui::Checkbox("Batasi thinking (reasoning_effort: low)", &fastReason)) {
+            g_FastReasoning.store(fastReason);
         }
         bool echoRes = g_EchoResult.load();
         if (ImGui::Checkbox("Echo hasil lokal di chat", &echoRes)) {
@@ -1638,10 +1967,16 @@ void RenderTranslateMenu() {
         ImGui::Text("Provider AI:");
         ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("##provider", &g_UiProviderIdx, kProviderItems, 6)) {
+            // Reset model agar tidak membawa sisa model provider sebelumnya
+            g_ModelBuf[0] = '\0';
             std::lock_guard<std::mutex> lock(g_ConfigMutex);
-            g_FetchedModels.clear();
-            g_LastStatus = std::string("Provider diubah ke ") + GetProviderName((ApiProvider)g_UiProviderIdx) +
-                           ". Isi API Key lalu Ambil Daftar Model.";
+            g_Provider = (ApiProvider)std::clamp(g_UiProviderIdx, 0, 5);
+            g_Model.clear();
+            g_PendingAutoModel.clear();
+            g_FilteredModels.clear();
+            g_AllFetchedModels.clear();
+            g_LastStatus = std::string("Provider -> ") + GetProviderName(g_Provider) +
+                           ". Isi API Key lalu klik Ambil Daftar Model.";
         }
 
         if (g_UiProviderIdx == (int)ApiProvider::CUSTOM) {
@@ -1675,7 +2010,7 @@ void RenderTranslateMenu() {
         }
 
         if (!modelsCopy.empty()) {
-            ImGui::Text("Pilih Model Aktif:");
+            ImGui::Text("Pilih Model Chat (urutan = rekomendasi):");
             ImGui::SetNextItemWidth(-1);
             const char* preview = (g_ModelBuf[0] != '\0') ? g_ModelBuf : "-- Pilih Model --";
             if (ImGui::BeginCombo("##modelcombo", preview)) {
@@ -1688,6 +2023,7 @@ void RenderTranslateMenu() {
                 }
                 ImGui::EndCombo();
             }
+            ImGui::Checkbox("Tampilkan semua model (termasuk non-chat/lama)", &g_ShowAllModels);
         }
 
         ImGui::Text("Model (manual / terpilih):");
@@ -1859,7 +2195,7 @@ bool GetD3D9Addresses(void** outEndScene, void** outReset) {
 void MainThread(HMODULE hModule) {
     InitPaths();
     { std::ofstream f(g_LogPath, std::ios::trunc); }
-    WriteLog("AutoTranslate.asi v2.4 loaded.");
+    WriteLog("AutoTranslate.asi v2.5 loaded.");
 
     while (g_Running.load() && (g_SampBase = (DWORD)GetModuleHandleA("samp.dll")) == 0) {
         Sleep(200);
