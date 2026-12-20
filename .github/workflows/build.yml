@@ -18,8 +18,9 @@ jobs:
           arch: x86
 
       - name: Compile JGRPTranslator.asi
+        shell: cmd
         run: |
-          cl /nologo /std:c++17 /O2 /MD /LD /EHsc ^
+          cl /nologo /std:c++17 /O2 /MT /LD /EHsc ^
             /I deps/imgui /I deps/kiero /I deps/sampapi/include ^
             src/main.cpp ^
             deps/imgui/imgui.cpp deps/imgui/imgui_draw.cpp deps/imgui/imgui_tables.cpp deps/imgui/imgui_widgets.cpp ^
