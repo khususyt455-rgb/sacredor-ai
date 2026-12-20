@@ -1,10 +1,13 @@
 #include <windows.h>
 #include <winhttp.h>
+#include <d3d9.h>
 #include <string>
 #include <sstream>
 #include <vector>
 #include <thread>
 #include <atomic>
+#include <mutex>
+#include <queue>
 #include <algorithm>
 #include "MinHook.h"
 #include "imgui.h"
@@ -12,11 +15,12 @@
 #include "imgui_impl_win32.h"
 
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "d3d9.lib")
 
 // ==========================================
 // OFFSETS SA-MP 0.3.DL-R1
 // ==========================================
-constexpr DWORD SAMP_SENDCHAT_OFFSET   = 0x5820;   // CGame/CInput SendChat
+constexpr DWORD SAMP_SENDCHAT_OFFSET   = 0x5820;   // CLocalPlayer::Chat / SendChat
 constexpr DWORD SAMP_SENDCMD_OFFSET    = 0x69190;  // CInput::Send
 constexpr DWORD SAMP_ADDCHATMSG_OFFSET = 0x67650;  // CChat::AddMessage
 constexpr DWORD SAMP_CHAT_PTR_OFFSET   = 0x2ACA10; // CChat*
@@ -32,27 +36,59 @@ enum class TranslateStyle {
     FACTION
 };
 
+struct QueuedAction {
+    bool isCommand;
+    void* thisPtr;
+    std::string text;
+};
+
 std::atomic<bool> g_MenuOpen(false);
+std::atomic<bool> g_ImGuiInit(false);
 std::atomic<TranslateStyle> g_CurrentStyle(TranslateStyle::OFF);
 
-// Masukkan API Key Groq kamu di sini (atau baca dari .ini)
+std::mutex g_QueueMutex;
+std::queue<QueuedAction> g_SendQueue;
+
+// Masukkan API Key Groq kamu di sini
 std::string g_ApiKey = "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";
 DWORD g_SampBase = 0;
+HWND g_GameHwnd = nullptr;
+WNDPROC oWndProc = nullptr;
 
-// Typedef fungsi SA-MP
+// Typedef fungsi SA-MP & D3D9
 typedef void(__thiscall* tSendChat)(void* thisPtr, const char* szText);
 typedef void(__thiscall* tSendCmd)(void* thisPtr, const char* szCmd);
 typedef void(__thiscall* tAddChatMsg)(void* thisPtr, DWORD color, const char* szText);
+typedef HRESULT(APIENTRY* tPresent)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+typedef HRESULT(APIENTRY* tReset)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 
 tSendChat oSendChat = nullptr;
 tSendCmd  oSendCmd  = nullptr;
+tPresent  oPresent  = nullptr;
+tReset    oReset    = nullptr;
 
-// Helper menampilkan pesan lokal di chatbox
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+// Helper aman untuk cek memory sebelum dibaca
+bool IsValidPtr(void* ptr, size_t size = 4) {
+    if (!ptr) return false;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    return true;
+}
+
 void AddClientMessage(DWORD color, const char* text) {
-    if (!g_SampBase) return;
-    DWORD pChat = *(DWORD*)(g_SampBase + SAMP_CHAT_PTR_OFFSET);
-    if (pChat) {
-        auto fn = (tAddChatMsg)(g_SampBase + SAMP_ADDCHATMSG_OFFSET);
+    if (!g_SampBase || !text) return;
+    DWORD* pChatPtr = (DWORD*)(g_SampBase + SAMP_CHAT_PTR_OFFSET);
+    if (!IsValidPtr(pChatPtr)) return;
+
+    DWORD pChat = *pChatPtr;
+    if (!IsValidPtr((void*)pChat)) return;
+
+    auto fn = (tAddChatMsg)(g_SampBase + SAMP_ADDCHATMSG_OFFSET);
+    if (IsValidPtr((void*)fn)) {
         fn((void*)pChat, color, text);
     }
 }
@@ -97,7 +133,6 @@ std::string EscapeJson(const std::string& s) {
     return o.str();
 }
 
-// Parser ringan untuk mengambil field "content" dari respons Groq
 std::string ExtractJsonContent(const std::string& json) {
     size_t pos = json.find("\"content\"");
     if (pos == std::string::npos) return "";
@@ -112,10 +147,8 @@ std::string ExtractJsonContent(const std::string& json) {
     for (size_t i = pos; i < json.size(); ++i) {
         char c = json[i];
         if (escaped) {
-            if (c == 'n') out.push_back(' ');
-            else if (c == 'r') {}
-            else if (c == 't') out.push_back(' ');
-            else out.push_back(c);
+            if (c == 'n' || c == 't') out.push_back(' ');
+            else if (c != 'r') out.push_back(c);
             escaped = false;
         } else if (c == '\\') {
             escaped = true;
@@ -129,7 +162,7 @@ std::string ExtractJsonContent(const std::string& json) {
 }
 
 // ==========================================
-// TRANSLATE FUNCTION (GROQ API VIA WINHTTP)
+// GROQ API TRANSLATE (WINHTTP)
 // ==========================================
 std::string TranslateText(const std::string& input, TranslateStyle style) {
     if (style == TranslateStyle::OFF || input.empty()) return input;
@@ -183,7 +216,7 @@ std::string TranslateText(const std::string& input, TranslateStyle style) {
 // ==========================================
 void __fastcall Hook_SendChat(void* thisPtr, void* edx, const char* szText) {
     if (!szText || strlen(szText) == 0) {
-        oSendChat(thisPtr, szText);
+        if (oSendChat) oSendChat(thisPtr, szText);
         return;
     }
 
@@ -192,23 +225,29 @@ void __fastcall Hook_SendChat(void* thisPtr, void* edx, const char* szText) {
         std::string orig(szText);
         std::thread([thisPtr, orig, style]() {
             std::string translated = TranslateText(orig, style);
-            oSendChat(thisPtr, translated.c_str());
+            std::lock_guard<std::mutex> lock(g_QueueMutex);
+            g_SendQueue.push({ false, thisPtr, translated });
         }).detach();
         return;
     }
 
-    oSendChat(thisPtr, szText);
+    if (oSendChat) oSendChat(thisPtr, szText);
 }
 
 void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
     if (!szCmd) {
-        oSendCmd(thisPtr, szCmd);
+        if (oSendCmd) oSendCmd(thisPtr, szCmd);
         return;
     }
 
     std::string cmdStr(szCmd);
     std::string lowerCmd = cmdStr;
     std::transform(lowerCmd.begin(), lowerCmd.end(), lowerCmd.begin(), ::tolower);
+
+    // Trim spasi di akhir jika ada
+    while (!lowerCmd.empty() && (lowerCmd.back() == ' ' || lowerCmd.back() == '\r' || lowerCmd.back() == '\n')) {
+        lowerCmd.pop_back();
+    }
 
     // Command: /tmenu
     if (lowerCmd == "/tmenu") {
@@ -217,7 +256,7 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
     }
 
     // Command: /atranslate [mode]
-    if (lowerCmd.rfind("/atranslate", 0) == 0) {
+    if (lowerCmd == "/atranslate" || lowerCmd.rfind("/atranslate ", 0) == 0) {
         std::string arg = "";
         if (lowerCmd.size() > 12) arg = lowerCmd.substr(12);
 
@@ -242,7 +281,7 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
         return;
     }
 
-    // Intercept /me dan /do jika translate aktif
+    // Intercept /me dan /do
     TranslateStyle style = g_CurrentStyle.load();
     if (style != TranslateStyle::OFF && (lowerCmd.rfind("/me ", 0) == 0 || lowerCmd.rfind("/do ", 0) == 0)) {
         std::string prefix = cmdStr.substr(0, 4);
@@ -250,40 +289,105 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
 
         std::thread([thisPtr, prefix, message, style]() {
             std::string translated = TranslateText(message, style);
-            std::string fullCmd = prefix + translated;
-            oSendCmd(thisPtr, fullCmd.c_str());
+            std::lock_guard<std::mutex> lock(g_QueueMutex);
+            g_SendQueue.push({ true, thisPtr, prefix + translated });
         }).detach();
         return;
     }
 
-    oSendCmd(thisPtr, szCmd);
+    if (oSendCmd) oSendCmd(thisPtr, szCmd);
 }
 
 // ==========================================
-// RENDER IMGUI MENU (/tmenu)
+// WNDPROC & DIRECTX 9 HOOK (IMGUI /tmenu)
 // ==========================================
-void RenderTranslateMenu() {
-    if (!g_MenuOpen.load()) return;
-
-    bool open = true;
-    ImGui::SetNextWindowSize(ImVec2(320, 230), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Auto-Translate Menu (/tmenu)", &open, ImGuiWindowFlags_NoCollapse)) {
-        TranslateStyle cur = g_CurrentStyle.load();
-        ImGui::Text("Status saat ini: %s", GetStyleName(cur).c_str());
-        ImGui::Separator();
-
-        if (ImGui::Button("OFF", ImVec2(-1, 25)))      g_CurrentStyle.store(TranslateStyle::OFF);
-        if (ImGui::Button("Gangster", ImVec2(-1, 25))) g_CurrentStyle.store(TranslateStyle::GANGSTER);
-        if (ImGui::Button("Formal", ImVec2(-1, 25)))   g_CurrentStyle.store(TranslateStyle::FORMAL);
-        if (ImGui::Button("Biker", ImVec2(-1, 25)))    g_CurrentStyle.store(TranslateStyle::BIKER);
-        if (ImGui::Button("Faction", ImVec2(-1, 25)))  g_CurrentStyle.store(TranslateStyle::FACTION);
-
-        ImGui::Separator();
-        ImGui::TextWrapped("Berlaku untuk: Chat biasa, /me, dan /do.");
+LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (g_MenuOpen.load()) {
+        if (ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam))
+            return true;
     }
-    ImGui::End();
+    return CallWindowProc(oWndProc, hWnd, uMsg, wParam, lParam);
+}
 
-    if (!open) g_MenuOpen.store(false);
+void FlushSendQueue() {
+    std::queue<QueuedAction> localQueue;
+    {
+        std::lock_guard<std::mutex> lock(g_QueueMutex);
+        std::swap(localQueue, g_SendQueue);
+    }
+
+    while (!localQueue.empty()) {
+        auto item = localQueue.front();
+        localQueue.pop();
+        if (item.isCommand && oSendCmd) {
+            oSendCmd(item.thisPtr, item.text.c_str());
+        } else if (!item.isCommand && oSendChat) {
+            oSendChat(item.thisPtr, item.text.c_str());
+        }
+    }
+}
+
+HRESULT APIENTRY Hook_Present(IDirect3DDevice9* pDevice, const RECT* pSrc, const RECT* pDst, HWND hWnd, const RGNDATA* pRgn) {
+    // Eksekusi pesan hasil translate di main thread game (aman dari crash)
+    FlushSendQueue();
+
+    if (!g_ImGuiInit.load()) {
+        D3DDEVICE_CREATION_PARAMETERS params;
+        if (SUCCEEDED(pDevice->GetCreationParameters(&params))) {
+            g_GameHwnd = params.hFocusWindow;
+            oWndProc = (WNDPROC)SetWindowLongPtr(g_GameHwnd, GWLP_WNDPROC, (LONG_PTR)Hook_WndProc);
+            ImGui::CreateContext();
+            ImGuiIO& io = ImGui::GetIO();
+            io.IniFilename = nullptr;
+            ImGui_ImplWin32_Init(g_GameHwnd);
+            ImGui_ImplDX9_Init(pDevice);
+            g_ImGuiInit.store(true);
+        }
+    }
+
+    if (g_ImGuiInit.load() && g_MenuOpen.load()) {
+        ImGui_ImplDX9_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+
+        ImGui::GetIO().MouseDrawCursor = true;
+
+        bool open = true;
+        ImGui::SetNextWindowSize(ImVec2(320, 230), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Auto-Translate Menu (/tmenu)", &open, ImGuiWindowFlags_NoCollapse)) {
+            TranslateStyle cur = g_CurrentStyle.load();
+            ImGui::Text("Status saat ini: %s", GetStyleName(cur).c_str());
+            ImGui::Separator();
+
+            if (ImGui::Button("OFF", ImVec2(-1, 25)))      g_CurrentStyle.store(TranslateStyle::OFF);
+            if (ImGui::Button("Gangster", ImVec2(-1, 25))) g_CurrentStyle.store(TranslateStyle::GANGSTER);
+            if (ImGui::Button("Formal", ImVec2(-1, 25)))   g_CurrentStyle.store(TranslateStyle::FORMAL);
+            if (ImGui::Button("Biker", ImVec2(-1, 25)))    g_CurrentStyle.store(TranslateStyle::BIKER);
+            if (ImGui::Button("Faction", ImVec2(-1, 25)))  g_CurrentStyle.store(TranslateStyle::FACTION);
+
+            ImGui::Separator();
+            ImGui::TextWrapped("Berlaku untuk: Chat biasa, /me, dan /do.");
+        }
+        ImGui::End();
+
+        if (!open) {
+            g_MenuOpen.store(false);
+            ImGui::GetIO().MouseDrawCursor = false;
+        }
+
+        ImGui::EndFrame();
+        ImGui::Render();
+        ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+    }
+
+    return oPresent(pDevice, pSrc, pDst, hWnd, pRgn);
+}
+
+HRESULT APIENTRY Hook_Reset(IDirect3DDevice9* pDevice, D3DPRESENT_PARAMETERS* pPresentationParameters) {
+    if (g_ImGuiInit.load()) ImGui_ImplDX9_InvalidateDeviceObjects();
+    HRESULT hr = oReset(pDevice, pPresentationParameters);
+    if (g_ImGuiInit.load()) ImGui_ImplDX9_CreateDeviceObjects();
+    return hr;
 }
 
 // ==========================================
@@ -293,15 +397,29 @@ void MainThread(HMODULE hModule) {
     while ((g_SampBase = (DWORD)GetModuleHandleA("samp.dll")) == 0) {
         Sleep(200);
     }
-    Sleep(3000);
+    Sleep(3500);
 
     MH_Initialize();
 
+    // Hook SendChat & SendCmd SA-MP
     void* pSendChat = (void*)(g_SampBase + SAMP_SENDCHAT_OFFSET);
     void* pSendCmd  = (void*)(g_SampBase + SAMP_SENDCMD_OFFSET);
-
     MH_CreateHook(pSendChat, &Hook_SendChat, reinterpret_cast<LPVOID*>(&oSendChat));
     MH_CreateHook(pSendCmd,  &Hook_SendCmd,  reinterpret_cast<LPVOID*>(&oSendCmd));
+
+    // Ambil vtable IDirect3DDevice9 dari GTA SA (0xC97C28) untuk hook Present & Reset
+    IDirect3DDevice9* pDevice = nullptr;
+    while (!pDevice) {
+        DWORD* pDevicePtr = (DWORD*)0xC97C28;
+        if (IsValidPtr(pDevicePtr)) {
+            pDevice = (IDirect3DDevice9*)(*pDevicePtr);
+        }
+        Sleep(100);
+    }
+
+    void** vTable = *(void***)pDevice;
+    MH_CreateHook(vTable[17], &Hook_Present, reinterpret_cast<LPVOID*>(&oPresent)); // Present
+    MH_CreateHook(vTable[16], &Hook_Reset,   reinterpret_cast<LPVOID*>(&oReset));   // Reset
 
     MH_EnableHook(MH_ALL_HOOKS);
 }
@@ -311,6 +429,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         DisableThreadLibraryCalls(hModule);
         CreateThread(nullptr, 0, (LPTHREAD_START_ROUTINE)MainThread, hModule, 0, nullptr);
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        if (g_GameHwnd && oWndProc) {
+            SetWindowLongPtr(g_GameHwnd, GWLP_WNDPROC, (LONG_PTR)oWndProc);
+        }
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
     }
