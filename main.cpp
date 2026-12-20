@@ -88,6 +88,7 @@ std::atomic<bool> g_Running(true);
 std::atomic<bool> g_MenuOpen(false);
 std::atomic<bool> g_ImGuiInit(false);
 std::atomic<bool> g_FetchingModels(false);
+std::atomic<bool> g_ReduceVocatives(true);
 std::atomic<TranslateStyle> g_CurrentStyle(TranslateStyle::OFF);
 
 std::mutex g_QueueMutex;
@@ -96,11 +97,14 @@ std::queue<QueuedAction> g_SendQueue;
 std::mutex g_ConfigMutex;
 std::string g_ApiKey = "gsk_MASUKKAN_API_KEY_GROQ_ANDA_DISINI";
 std::string g_Model  = "";
-std::string g_LastStatus = "Siap. Klik 'Ambil Daftar Model dari Groq' dulu.";
+std::string g_LastStatus = "Siap. Pilih mode & model Groq.";
 std::vector<std::string> g_FetchedModels;
 char g_ApiKeyBuf[256] = { 0 };
 char g_ModelBuf[128]  = { 0 };
 bool g_ShowKey = false;
+
+std::mutex g_HistoryMutex;
+std::vector<std::string> g_RecentOutputs; // 3 output chat terakhir untuk anti-spam panggilan
 
 bool g_HasCodSmp = false;
 bool g_HasSampAddon = false;
@@ -324,6 +328,58 @@ std::string SanitizeToken(const std::string& raw) {
     return out;
 }
 
+bool IsWordChar(char c) {
+    unsigned char u = (unsigned char)c;
+    return std::isalnum(u) != 0 || c == '\'';
+}
+
+bool ContainsWordCI(const std::string& lowerText, const char* word) {
+    size_t wlen = strlen(word);
+    if (wlen == 0 || lowerText.size() < wlen) return false;
+    size_t pos = 0;
+    while ((pos = lowerText.find(word, pos)) != std::string::npos) {
+        bool leftOk  = (pos == 0) || !IsWordChar(lowerText[pos - 1]);
+        bool rightOk = (pos + wlen >= lowerText.size()) || !IsWordChar(lowerText[pos + wlen]);
+        if (leftOk && rightOk) return true;
+        pos += wlen;
+    }
+    return false;
+}
+
+void RecordRecentOutput(const std::string& text) {
+    std::lock_guard<std::mutex> lock(g_HistoryMutex);
+    g_RecentOutputs.push_back(ToLowerSafe(text));
+    if (g_RecentOutputs.size() > 3) {
+        g_RecentOutputs.erase(g_RecentOutputs.begin());
+    }
+}
+
+std::vector<std::string> GetRecentBannedVocatives() {
+    static const char* kVocatives[] = {
+        "homie", "homies", "dawg", "dog", "fool", "fools", "ese", "cuz", "cuh",
+        "bro", "bruh", "brah", "brother", "brothers", "fam", "dude", "man",
+        "pal", "buddy", "mate", "boss", "chief", "sir", "ma'am", "madam",
+        "partner", "officer", "yo"
+    };
+
+    std::vector<std::string> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(g_HistoryMutex);
+        snapshot = g_RecentOutputs;
+    }
+
+    std::vector<std::string> banned;
+    for (const char* voc : kVocatives) {
+        for (const std::string& line : snapshot) {
+            if (ContainsWordCI(line, voc)) {
+                banned.emplace_back(voc);
+                break;
+            }
+        }
+    }
+    return banned;
+}
+
 void InitPaths() {
     char path[MAX_PATH] = { 0 };
     GetModuleFileNameA(g_hModule, path, MAX_PATH);
@@ -352,6 +408,7 @@ void SaveConfig() {
     }
     WritePrivateProfileStringA("Config", "ApiKey", apiKey.c_str(), g_IniPath.c_str());
     WritePrivateProfileStringA("Config", "Model", model.c_str(), g_IniPath.c_str());
+    WritePrivateProfileStringA("Config", "ReduceVocatives", g_ReduceVocatives.load() ? "1" : "0", g_IniPath.c_str());
 }
 
 void LoadConfig(DWORD* outSendChatOverride) {
@@ -362,6 +419,7 @@ void LoadConfig(DWORD* outSendChatOverride) {
     if (!exists) {
         WritePrivateProfileStringA("Config", "ApiKey", g_ApiKey.c_str(), g_IniPath.c_str());
         WritePrivateProfileStringA("Config", "Model", g_Model.c_str(), g_IniPath.c_str());
+        WritePrivateProfileStringA("Config", "ReduceVocatives", "1", g_IniPath.c_str());
         WritePrivateProfileStringA("Offsets", "SendChat", "", g_IniPath.c_str());
         WritePrivateProfileStringA("Offsets", "SendCmd", "", g_IniPath.c_str());
         WritePrivateProfileStringA("Offsets", "AddEntry", "", g_IniPath.c_str());
@@ -371,6 +429,8 @@ void LoadConfig(DWORD* outSendChatOverride) {
     char modelBuf[128] = { 0 };
     GetPrivateProfileStringA("Config", "ApiKey", g_ApiKey.c_str(), keyBuf, sizeof(keyBuf), g_IniPath.c_str());
     GetPrivateProfileStringA("Config", "Model", g_Model.c_str(), modelBuf, sizeof(modelBuf), g_IniPath.c_str());
+    int reduceVoc = GetPrivateProfileIntA("Config", "ReduceVocatives", 1, g_IniPath.c_str());
+    g_ReduceVocatives.store(reduceVoc != 0);
 
     std::string cleanKey   = SanitizeToken(keyBuf);
     std::string cleanModel = SanitizeToken(modelBuf);
@@ -483,7 +543,6 @@ DWORD ResolveSendChatAddress(DWORD sendCmdAddr, DWORD overrideOffset, bool* outI
                 WriteLog(logBuf);
             }
 
-            // Auto-hook hanya kandidat pada rentang aman CLocalPlayer (0x4000..0x9000)
             if (candRva < 0x4000 || candRva > 0x9000 || f6 == 0xC3) continue;
 
             DWORD score = 100;
@@ -535,6 +594,21 @@ void EnqueueLocalMsg(DWORD colorARGB, const std::string& text) {
     g_SendQueue.push({ ActionType::LOCAL_MSG, nullptr, colorARGB, text });
 }
 
+std::string StripThinkTags(const std::string& s) {
+    std::string out = s;
+    while (true) {
+        size_t start = out.find("<think>");
+        if (start == std::string::npos) break;
+        size_t end = out.find("</think>", start);
+        if (end == std::string::npos) {
+            out.erase(start);
+            break;
+        }
+        out.erase(start, (end + 8) - start);
+    }
+    return out;
+}
+
 std::string NormalizeForSamp(const std::string& input) {
     std::string out;
     out.reserve(input.size());
@@ -559,6 +633,7 @@ std::string NormalizeForSamp(const std::string& input) {
 }
 
 std::string SanitizeOutput(std::string s, size_t maxLen) {
+    s = StripThinkTags(s);
     s = Trim(NormalizeForSamp(s));
     if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
         s = Trim(s.substr(1, s.size() - 2));
@@ -590,14 +665,100 @@ void SetMode(TranslateStyle style, const char* source) {
     }
 }
 
-std::string GetStylePrompt(TranslateStyle style) {
+// ==========================================
+// PROMPT ENGINEERING (SLANG-TO-SLANG + ANTI SPAM PANGGILAN)
+// ==========================================
+std::string GetStylePrompt(TranslateStyle style, const char* rpPrefix, bool reduceVocatives, const std::vector<std::string>& recentBanned) {
+    std::string pfx = rpPrefix ? ToLowerSafe(Trim(rpPrefix)) : "";
+
+    std::string prompt;
+    prompt += "You are a GTA SA-MP roleplay translator from Indonesian (including slang, abbreviations, regional/street terms, and mixed Indo-English) into natural English matching the assigned persona.\n";
+    prompt += "Indonesian slang & shorthand guide:\n";
+    prompt += "- Pronouns: gw/gua/gue/ane/w=I/me, lu/lo/elu/ente/u=you, doi=he/she/partner, org/org2=person/people.\n";
+    prompt += "- Shortcuts: ga/gak/gk/kagak/nggak/kaga=not, udh/udah/dah=already, blm/belom=not yet, yg=that, dgn/sm=with, dr=from, trs/trus=then, lg=currently/again, skrg=now, bsk=tomorrow, kmrn=yesterday, bgt/bngt/parah=very, aj/aja=just, doang/cma/cuma=only, ntar/tar=later, dpt=get, msh=still, gmn=how, knp=why, dmn=where, emg/emang=really, bkn=not, jgn=don't, krn/karna=because, tp/tapi=but, jd=so/become, bs=can, mw/mau=want, pny=have, liat=see, tau/tw=know, bikin=make, pake=use/wear, nyari=look for, mbl=car, mtr=motorcycle, tmn=friend, duit/fulus/cuan=money/cash.\n";
+    prompt += "- Slang/idioms: kuy/skuy/gas/gaskeun/hayu=let's go, mager=too lazy/drained, gabut=bored/idle, santuy/santai/selow/kalem=chill/relax, cabut/balik/cus=leave/head out, otw=on the way, nongki/nongkrong=hang out, mampir=drop by, kicep=quiet/stunned, kepo=nosy, baper=taking it personally, sotoy=know-it-all, songong/tengil/belagu=cocky/arrogant, bacot/cerewet/ngoceh=running your mouth/talking too much, ribut/gelud=fight/altercation, begal/palak/malak=rob/jack/extort, nyenggol=bump/mess with, cepu=snitch, bucin=obsessed, gacor=on fire/running great, boncos/bokek/kere/tipis=broke/short on cash, caper=attention-seeking, julid=hating/gossiping, halu=delusional, gaje=nonsense, gercep=move fast, ambyar/ancur=messed up/ruined, mantap/mantul/gokil=solid/awesome, yoi/sip/siap/aman=alright/got it, anjir/njir/anjay/buset=damn/whoa (tone cue), wkwk/wk=laugh.\n";
+    prompt += "- Particles (nih, tuh, deh, dong, sih, lah, kek, mah, kan, ya): reflect their attitude naturally; never translate them literally.\n";
+    prompt += "- Preserve proper nouns, character names, IDs, street/place names, vehicle models, and $ amounts accurately.\n";
+    prompt += "- Translate slang meaning into the matching English slang/register below — never translate literally.\n";
+    prompt += "- If input is already English, rewrite it smoothly to match the assigned slang/register.\n";
+
     switch (style) {
-        case TranslateStyle::GANGSTER: return "Translate the input into natural, concise English using South Central/Los Santos street gangster slang (e.g., homie, dawg, ain't, finna). Max 110 characters. Output ONLY the translated text without quotes or explanations.";
-        case TranslateStyle::FORMAL:   return "Translate the input into concise, polite, formal English. Max 110 characters. Output ONLY the translated text without quotes or explanations.";
-        case TranslateStyle::BIKER:    return "Translate the input into concise, rugged English using motorcycle club/biker slang (e.g., brother, prospect, iron, road). Max 110 characters. Output ONLY the translated text without quotes or explanations.";
-        case TranslateStyle::FACTION:  return "Translate the input into concise, disciplined official/tactical English suitable for LEO/faction roleplay. Max 110 characters. Output ONLY the translated text without quotes or explanations.";
-        default:                       return "Translate into concise natural English. Output ONLY the translated text without quotes.";
+        case TranslateStyle::GANGSTER:
+            prompt += "Persona: Los Santos / South Central West Coast street gangster.\n";
+            prompt += "Use authentic street verbs, rhythm, and contractions instead of nicknames: ain't, finna, tryna, boutta, lowkey, deadass, trippin', buggin', wildin', slide, bounce, dip, pull up, posted up, whip, bread/paper/stack, static/beef, yappin', runnin' your mouth, frontin', no cap, snitch, 12/feds, bet, word, straight up, beat.\n";
+            prompt += "Examples (notice how natural they sound with NO nickname spam):\n";
+            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"Haha chill, I'm finna dip early.\"\n";
+            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let's slide then, quit all that yappin'.\"\n";
+            prompt += "\"songong bgt nih org\" -> \"They really be trippin' for no reason.\"\n";
+            prompt += "\"mager bgt gw, duit jg lg tipis\" -> \"I'm too beat to move, and my bread lookin' thin.\"\n";
+            prompt += "\"jgn cepu lu nanti ribut\" -> \"Don't go snitchin', ain't tryna catch extra static.\"\n";
+            prompt += "\"otw nih tunggu bentar\" -> \"Boutta pull up, hold tight.\"\n";
+            break;
+
+        case TranslateStyle::FORMAL:
+            prompt += "Persona: Polite, articulate, formal English.\n";
+            prompt += "Convert all Indonesian slang into respectful, standard phrasing. NO slang, NO casual fillers, omit 'wkwk' or soften politely.\n";
+            prompt += "Examples:\n";
+            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"No worries at all. I will take my leave now.\"\n";
+            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let us proceed instead of merely talking about it.\"\n";
+            prompt += "\"songong bgt nih org\" -> \"That person is acting rather arrogant.\"\n";
+            prompt += "\"mager bgt gw, duit jg lg tipis\" -> \"I am quite fatigued, and my finances are tight right now.\"\n";
+            prompt += "\"ntar aja gw kabarin lg\" -> \"I will update you shortly.\"\n";
+            prompt += "\"otw nih tunggu bentar\" -> \"I am on my way. Please hold on a moment.\"\n";
+            break;
+
+        case TranslateStyle::BIKER:
+            prompt += "Persona: Rugged outlaw motorcycle club (MC) biker.\n";
+            prompt += "Express biker vibe through gritty phrasing and road slang instead of repeating titles: ain't, gonna, fixin' to, hell, damn, hittin' the road, roll out, iron/sled/hog/scoot (bike), cage (car), blacktop, beat as hell, tore up, turnin' wrenches, flappin' your gums, shootin' the breeze, posted up, reckon, flat broke, scratch/green, scrap, fair enough, right on, no skin off my back.\n";
+            prompt += "Examples:\n";
+            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"Heh take it easy, I'm hittin' the road early.\"\n";
+            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let's roll out then, quit flappin' your gums.\"\n";
+            prompt += "\"motor gw rusak parah nih\" -> \"My iron's tore up real bad.\"\n";
+            prompt += "\"mager bgt gw, duit jg lg tipis\" -> \"Beat as hell right now, and scratch is runnin' dry.\"\n";
+            prompt += "\"nongki dmn nih ntar malem?\" -> \"Where we posted up tonight?\"\n";
+            prompt += "\"otw nih tunggu bentar\" -> \"Rollin' your way now, sit tight.\"\n";
+            break;
+
+        case TranslateStyle::FACTION:
+            prompt += "Persona: Disciplined, concise official/tactical English for LEO, EMS, or government faction roleplay.\n";
+            prompt += "Convert slang into calm, clear, professional wording (en route, stand by, acknowledged, understood, negative, altercation, disturbance, individual, uncooperative, signing off, resume, fatigued, limited funds). NO street slang and NO 'wkwk'. Vary acknowledgments naturally instead of repeating 'copy' every line.\n";
+            prompt += "Examples:\n";
+            prompt += "\"wkwk santuy bre, gw cabut duluan ya\" -> \"Understood, no issue. I am heading out early.\"\n";
+            prompt += "\"otw lokasi bre, aman\" -> \"En route to the location now.\"\n";
+            prompt += "\"ada yg ribut di deket sini\" -> \"There is a disturbance occurring nearby.\"\n";
+            prompt += "\"songong bgt nih org\" -> \"This individual is being uncooperative and disrespectful.\"\n";
+            prompt += "\"cabut dulu gw, lanjut besok\" -> \"Signing off for now. We will resume tomorrow.\"\n";
+            prompt += "\"gaskeun lah jgn bacot doang\" -> \"Let us execute now and avoid unnecessary talk.\"\n";
+            break;
+
+        default:
+            prompt += "Persona: Natural everyday English matching the casual/neutral level of the input.\n";
+            break;
     }
+
+    if (reduceVocatives) {
+        prompt += "STRICT VOCATIVE RULE: Do NOT spam or inject forms of address/nicknames such as homie, dawg, fool, ese, cuz, bro, bruh, brother, fam, man, dude, pal, buddy, boss, chief, sir, ma'am, partner, officer, or starting fillers like 'Yo,'.\n";
+        prompt += "Casual Indonesian address words (bre, bro, ngab, cuy, coy, bang, lur, pak, bos) are usually just filler — DROP them by default and let tone/slang carry the vibe.\n";
+        if (!recentBanned.empty()) {
+            prompt += "Do NOT use ANY of these recently used words in this reply: ";
+            for (size_t i = 0; i < recentBanned.size(); ++i) {
+                if (i > 0) prompt += ", ";
+                prompt += recentBanned[i];
+            }
+            prompt += ".\n";
+        }
+    }
+
+    if (pfx == "/me") {
+        prompt += "Format: GTA RP /me action. Start directly with a lowercase 3rd-person present verb (e.g., 'grabs...', 'leans...', 'checks...'). No first-person 'I', no greetings/vocatives, subtle matching tone in word choice only, and DO NOT include '/me' in output.\n";
+    } else if (pfx == "/do") {
+        prompt += "Format: GTA RP /do scene/condition description. Clear 3rd-person English describing visible state or result. No spoken slang fillers or vocatives, and DO NOT include '/do' in output.\n";
+    } else {
+        prompt += "Format: Direct in-character spoken dialogue.\n";
+    }
+
+    prompt += "Constraint: Max 110 characters. Output ONLY the final translated text without quotes, notes, or explanations.";
+    return prompt;
 }
 
 // ==========================================
@@ -686,7 +847,7 @@ bool PerformGroqHttp(const wchar_t* method, const wchar_t* path, const std::stri
     *outErr = 0;
     outResponse->clear();
 
-    HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 SAMPAutoTranslate/2.2",
+    HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 SAMPAutoTranslate/2.3",
                                      WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME,
                                      WINHTTP_NO_PROXY_BYPASS, 0);
@@ -834,7 +995,7 @@ void FetchGroqModelsAsync(const std::string& apiKey) {
     }).detach();
 }
 
-std::string TranslateText(const std::string& input, TranslateStyle style, size_t maxLen, bool* outSuccess = nullptr) {
+std::string TranslateText(const std::string& input, TranslateStyle style, size_t maxLen, bool* outSuccess = nullptr, const char* rpPrefix = "") {
     if (outSuccess) *outSuccess = false;
     if (style == TranslateStyle::OFF || input.empty()) return input;
 
@@ -857,10 +1018,15 @@ std::string TranslateText(const std::string& input, TranslateStyle style, size_t
         return SanitizeOutput(input, maxLen);
     }
 
+    bool reduceVoc = g_ReduceVocatives.load();
+    bool isRpCmd = (rpPrefix && rpPrefix[0] != '\0');
+    std::vector<std::string> banned = (reduceVoc && !isRpCmd) ? GetRecentBannedVocatives() : std::vector<std::string>();
+
+    std::string sysPrompt = GetStylePrompt(style, rpPrefix, reduceVoc, banned);
     std::string body = R"({"model":")" + EscapeJson(model) +
-        R"(","messages":[{"role":"system","content":")" + EscapeJson(GetStylePrompt(style)) +
+        R"(","messages":[{"role":"system","content":")" + EscapeJson(sysPrompt) +
         R"("},{"role":"user","content":")" + EscapeJson(input) +
-        R"("}],"temperature":0.6,"max_tokens":120})";
+        R"("}],"temperature":0.5,"max_tokens":120})";
 
     DWORD statusCode = 0, lastErr = 0;
     std::string response;
@@ -893,10 +1059,22 @@ std::string TranslateText(const std::string& input, TranslateStyle style, size_t
     }
 
     std::string translated = SanitizeOutput(ExtractJsonStringAfter(response, msgPos, "content"), maxLen);
+    if (isRpCmd) {
+        std::string pfxLower = ToLowerSafe(Trim(rpPrefix));
+        std::string transLower = ToLowerSafe(translated);
+        if (transLower.rfind(pfxLower + " ", 0) == 0) {
+            translated = Trim(translated.substr(pfxLower.size() + 1));
+        }
+    }
+
     if (translated.empty()) {
         WriteLog("Groq HTTP 200 tapi content kosong.");
         SetLastStatus("Error: Hasil translate kosong.");
         return SanitizeOutput(input, maxLen);
+    }
+
+    if (!isRpCmd) {
+        RecordRecentOutput(translated);
     }
 
     if (outSuccess) *outSuccess = true;
@@ -975,14 +1153,14 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
 
     TranslateStyle style = g_CurrentStyle.load();
     if (style != TranslateStyle::OFF && (lowerCmd.rfind("/me ", 0) == 0 || lowerCmd.rfind("/do ", 0) == 0)) {
-        std::string prefix = trimmed.substr(0, 4);
+        std::string prefix = ToLowerSafe(trimmed.substr(0, 4));
         std::string message = Trim(trimmed.substr(4));
         if (!message.empty()) {
             WriteLog("[CMD IN] " + prefix + message);
             std::thread([prefix, message, style]() {
                 if (!g_Running.load()) return;
                 bool ok = false;
-                std::string translated = TranslateText(message, style, 114, &ok);
+                std::string translated = TranslateText(message, style, 114, &ok, prefix.c_str());
                 WriteLog(std::string(ok ? "[CMD OUT OK] " : "[CMD OUT FALLBACK] ") + prefix + translated);
                 std::lock_guard<std::mutex> lock(g_QueueMutex);
                 g_SendQueue.push({ ActionType::SEND_CMD, nullptr, 0, prefix + translated });
@@ -1083,8 +1261,8 @@ void RenderTranslateMenu() {
     }
 
     bool open = true;
-    ImGui::SetNextWindowSize(ImVec2(390, 470), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Auto-Translate (/tmenu)", &open, ImGuiWindowFlags_NoCollapse)) {
+    ImGui::SetNextWindowSize(ImVec2(400, 505), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Auto-Translate v2.3 (/tmenu)", &open, ImGuiWindowFlags_NoCollapse)) {
         TranslateStyle cur = g_CurrentStyle.load();
         ImGui::Text("Mode Aktif : %s", GetStyleName(cur).c_str());
         ImGui::Text("SA-MP      : %s | CODSMP: %s | Addon: %s",
@@ -1098,6 +1276,11 @@ void RenderTranslateMenu() {
         if (ImGui::Button("Formal", ImVec2(-1, 24)))   SetMode(TranslateStyle::FORMAL, "menu");
         if (ImGui::Button("Biker", ImVec2(-1, 24)))    SetMode(TranslateStyle::BIKER, "menu");
         if (ImGui::Button("Faction", ImVec2(-1, 24)))  SetMode(TranslateStyle::FACTION, "menu");
+
+        bool reduceVoc = g_ReduceVocatives.load();
+        if (ImGui::Checkbox("Minimalkan panggilan (anti homie/dawg)", &reduceVoc)) {
+            g_ReduceVocatives.store(reduceVoc);
+        }
 
         ImGui::Separator();
         ImGui::Text("Groq API Key:");
@@ -1153,7 +1336,6 @@ void RenderTranslateMenu() {
         }
 
         if (ImGui::Button("Tes Translate (Groq)", ImVec2(-1, 24))) {
-            // Gunakan isi kotak terbaru agar tidak perlu lupa klik Simpan saat mengetes
             std::string cleanKey   = SanitizeToken(g_ApiKeyBuf);
             std::string cleanModel = SanitizeToken(g_ModelBuf);
             if (!cleanKey.empty() && !cleanModel.empty()) {
@@ -1161,14 +1343,14 @@ void RenderTranslateMenu() {
                 g_ApiKey = cleanKey;
                 g_Model  = cleanModel;
             }
-            TranslateStyle testStyle = (cur == TranslateStyle::OFF) ? TranslateStyle::FORMAL : cur;
-            SetLastStatus("Menguji koneksi ke Groq...");
+            TranslateStyle testStyle = (cur == TranslateStyle::OFF) ? TranslateStyle::GANGSTER : cur;
+            SetLastStatus("Menguji koneksi & slang ke Groq...");
             std::thread([testStyle]() {
                 if (!g_Running.load()) return;
                 bool ok = false;
-                std::string res = TranslateText("halo bro apa kabar hari ini", testStyle, 114, &ok);
+                std::string res = TranslateText("wkwk santuy bre, gw cabut duluan ya, mager bgt duit lg tipis", testStyle, 114, &ok);
                 if (ok) {
-                    EnqueueLocalMsg(0xFF00FF00, "[ATranslate TES OK] " + res);
+                    EnqueueLocalMsg(0xFF00FF00, "[ATranslate TES - " + GetStyleName(testStyle) + "] " + res);
                 }
             }).detach();
         }
@@ -1322,7 +1504,7 @@ bool GetD3D9Addresses(void** outEndScene, void** outReset) {
 void MainThread(HMODULE hModule) {
     InitPaths();
     { std::ofstream f(g_LogPath, std::ios::trunc); }
-    WriteLog("AutoTranslate.asi v2.2 loaded.");
+    WriteLog("AutoTranslate.asi v2.3 loaded.");
 
     while (g_Running.load() && (g_SampBase = (DWORD)GetModuleHandleA("samp.dll")) == 0) {
         Sleep(200);
