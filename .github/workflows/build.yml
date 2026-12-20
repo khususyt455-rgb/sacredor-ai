@@ -33,7 +33,7 @@ jobs:
             /I deps/imgui ^
             /I deps/imgui/backends ^
             /I deps/minhook/include ^
-            src/main.cpp ^
+            main.cpp ^
             deps/imgui/imgui.cpp ^
             deps/imgui/imgui_draw.cpp ^
             deps/imgui/imgui_tables.cpp ^
