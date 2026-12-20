@@ -87,6 +87,7 @@ std::mutex g_LogMutex;
 std::atomic<bool> g_Running(true);
 std::atomic<bool> g_MenuOpen(false);
 std::atomic<bool> g_ImGuiInit(false);
+std::atomic<bool> g_FetchingModels(false);
 std::atomic<TranslateStyle> g_CurrentStyle(TranslateStyle::OFF);
 
 std::mutex g_QueueMutex;
@@ -94,8 +95,9 @@ std::queue<QueuedAction> g_SendQueue;
 
 std::mutex g_ConfigMutex;
 std::string g_ApiKey = "gsk_MASUKKAN_API_KEY_GROQ_ANDA_DISINI";
-std::string g_Model  = "llama-3.1-8b-instant";
-std::string g_LastStatus = "Siap.";
+std::string g_Model  = "";
+std::string g_LastStatus = "Siap. Klik 'Ambil Daftar Model dari Groq' dulu.";
+std::vector<std::string> g_FetchedModels;
 char g_ApiKeyBuf[256] = { 0 };
 char g_ModelBuf[128]  = { 0 };
 bool g_ShowKey = false;
@@ -372,7 +374,6 @@ void LoadConfig(DWORD* outSendChatOverride) {
 
     std::string cleanKey   = SanitizeToken(keyBuf);
     std::string cleanModel = SanitizeToken(modelBuf);
-    if (cleanModel.empty()) cleanModel = "llama-3.1-8b-instant";
 
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
@@ -414,7 +415,7 @@ void DetectSampVersionAndMods() {
     WriteLog(msg);
 }
 
-// Cari alamat asli CLocalPlayer::Chat dari dalam CInput::ProcessInput
+// Cari & log seluruh target CALL di sekitar CInput::Send (diagnostik aman)
 DWORD ResolveSendChatAddress(DWORD sendCmdAddr, DWORD overrideOffset, bool* outIsCdecl) {
     *outIsCdecl = false;
     if (overrideOffset != 0) {
@@ -433,6 +434,7 @@ DWORD ResolveSendChatAddress(DWORD sendCmdAddr, DWORD overrideOffset, bool* outI
     DWORD bestAddr = 0;
     DWORD bestScore = 0;
     bool bestCdecl = false;
+    std::vector<DWORD> loggedRvas;
 
     for (DWORD i = 0; i + 5 < codeSize; ++i) {
         DWORD addr = codeStart + i;
@@ -448,8 +450,8 @@ DWORD ResolveSendChatAddress(DWORD sendCmdAddr, DWORD overrideOffset, bool* outI
         snprintf(foundBuf, sizeof(foundBuf), "Found CALL CInput::Send at RVA 0x%lX", addr - g_SampBase);
         WriteLog(foundBuf);
 
-        DWORD scanBegin = (addr > codeStart + 0x90) ? (addr - 0x90) : codeStart;
-        DWORD scanEnd   = (addr + 0xB0 < codeStart + codeSize - 8) ? (addr + 0xB0) : (codeStart + codeSize - 8);
+        DWORD scanBegin = (addr > codeStart + 0x120) ? (addr - 0x120) : codeStart;
+        DWORD scanEnd   = (addr + 0x120 < codeStart + codeSize - 8) ? (addr + 0x120) : (codeStart + codeSize - 8);
 
         for (DWORD p = scanBegin; p < scanEnd; ++p) {
             BYTE op2 = 0;
@@ -457,10 +459,9 @@ DWORD ResolveSendChatAddress(DWORD sendCmdAddr, DWORD overrideOffset, bool* outI
             int32_t rel2 = 0;
             if (!SafeReadInt32(p + 1, &rel2)) continue;
             DWORD cand = (DWORD)((intptr_t)(p + 5) + rel2);
-            if (cand <= g_SampBase) continue;
+            if (cand <= g_SampBase || cand >= codeStart + codeSize) continue;
             DWORD candRva = cand - g_SampBase;
-            if (cand == sendCmdAddr || candRva == g_Offsets.addEntry) continue;
-            if (candRva < 0x4000 || candRva > 0x9000) continue;
+            if (cand == sendCmdAddr || candRva == g_Offsets.addEntry || candRva < 0x1000) continue;
 
             BYTE b0 = 0, b1 = 0, b2 = 0, f0 = 0, f6 = 0;
             SafeReadByte(p + 5, &b0);
@@ -468,22 +469,28 @@ DWORD ResolveSendChatAddress(DWORD sendCmdAddr, DWORD overrideOffset, bool* outI
             SafeReadByte(p + 7, &b2);
             SafeReadByte(cand, &f0);
             SafeReadByte(cand + 6, &f6);
-            if (f0 == 0xC3 || f6 == 0xC3) continue; // skip getter super kecil
+            if (f0 == 0xC3) continue;
 
             bool isCdecl = (b0 == 0x83 && b1 == 0xC4 && b2 == 0x04);
             int dist = (int)(p - addr);
+
+            if (std::find(loggedRvas.begin(), loggedRvas.end(), candRva) == loggedRvas.end()) {
+                loggedRvas.push_back(candRva);
+                char logBuf[160];
+                snprintf(logBuf, sizeof(logBuf),
+                         "Scan CALL target: RVA=0x%lX dist=%+d cdecl=%d first=0x%02X",
+                         candRva, dist, isCdecl ? 1 : 0, f0);
+                WriteLog(logBuf);
+            }
+
+            // Auto-hook hanya kandidat pada rentang aman CLocalPlayer (0x4000..0x9000)
+            if (candRva < 0x4000 || candRva > 0x9000 || f6 == 0xC3) continue;
 
             DWORD score = 100;
             if (candRva == g_Offsets.sendChat) score += 1000;
             if (candRva >= 0x5000 && candRva <= 0x6500) score += 200;
             int absDist = dist < 0 ? -dist : dist;
-            if (absDist < 128) score += (128 - absDist);
-
-            char logBuf[160];
-            snprintf(logBuf, sizeof(logBuf),
-                     "Candidate SendChat: RVA=0x%lX dist=%+d cdecl=%d score=%lu first=0x%02X",
-                     candRva, dist, isCdecl ? 1 : 0, score, f0);
-            WriteLog(logBuf);
+            if (absDist < 200) score += (200 - absDist);
 
             if (score > bestScore) {
                 bestScore = score;
@@ -502,7 +509,7 @@ DWORD ResolveSendChatAddress(DWORD sendCmdAddr, DWORD overrideOffset, bool* outI
     }
 
     char fbBuf[128];
-    snprintf(fbBuf, sizeof(fbBuf), "No SendChat caller candidate found, fallback RVA=0x%lX", g_Offsets.sendChat);
+    snprintf(fbBuf, sizeof(fbBuf), "No SendChat caller candidate in 0x4000..0x9000, fallback RVA=0x%lX", g_Offsets.sendChat);
     WriteLog(fbBuf);
     return g_SampBase + g_Offsets.sendChat;
 }
@@ -533,7 +540,6 @@ std::string NormalizeForSamp(const std::string& input) {
     out.reserve(input.size());
     for (size_t i = 0; i < input.size(); ++i) {
         unsigned char c = (unsigned char)input[i];
-        // Normalisasi tanda kutip/strip UTF-8 ke ASCII untuk chat SA-MP
         if (c == 0xE2 && i + 2 < input.size()) {
             unsigned char c1 = (unsigned char)input[i + 1];
             unsigned char c2 = (unsigned char)input[i + 2];
@@ -570,6 +576,17 @@ std::string GetStyleName(TranslateStyle style) {
         case TranslateStyle::BIKER:    return "Biker";
         case TranslateStyle::FACTION:  return "Faction";
         default:                       return "OFF";
+    }
+}
+
+void SetMode(TranslateStyle style, const char* source) {
+    g_CurrentStyle.store(style);
+    std::string name = GetStyleName(style);
+    WriteLog(std::string("Mode changed -> ") + name + " (" + source + ")");
+    if (style == TranslateStyle::OFF) {
+        AddClientMessage(0xFFFFAA00, "[ATranslate] Auto translate dimatikan.");
+    } else {
+        AddClientMessage(0xFF00FF00, (std::string("[ATranslate] Mode aktif: ") + name).c_str());
     }
 }
 
@@ -613,7 +630,7 @@ int HexVal(char c) {
     return -1;
 }
 
-std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, const char* key) {
+std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, const char* key, size_t* outEndPos = nullptr) {
     std::string pattern = std::string("\"") + key + "\"";
     size_t pos = json.find(pattern, startPos);
     if (pos == std::string::npos) return "";
@@ -626,7 +643,8 @@ std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, con
 
     std::string out;
     bool escaped = false;
-    for (size_t i = pos; i < json.size(); ++i) {
+    size_t i = pos;
+    for (; i < json.size(); ++i) {
         char c = json[i];
         if (escaped) {
             if (c == 'n' || c == 't') out.push_back(' ');
@@ -653,12 +671,167 @@ std::string ExtractJsonStringAfter(const std::string& json, size_t startPos, con
         } else if (c == '\\') {
             escaped = true;
         } else if (c == '"') {
+            if (outEndPos) *outEndPos = i + 1;
             break;
         } else {
             out.push_back(c);
         }
     }
     return out;
+}
+
+bool PerformGroqHttp(const wchar_t* method, const wchar_t* path, const std::string& apiKey,
+                     const std::string& body, DWORD* outStatus, DWORD* outErr, std::string* outResponse) {
+    *outStatus = 0;
+    *outErr = 0;
+    outResponse->clear();
+
+    HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 SAMPAutoTranslate/2.2",
+                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME,
+                                     WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) { *outErr = GetLastError(); return false; }
+
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
+        protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+    }
+    WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 8000);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, L"api.groq.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConnect) { *outErr = GetLastError(); WinHttpCloseHandle(hSession); return false; }
+
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, method, path, nullptr, WINHTTP_NO_REFERER,
+                                            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!hRequest) {
+        *outErr = GetLastError();
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    std::wstring wKey(apiKey.begin(), apiKey.end());
+    std::wstring headers = body.empty()
+        ? (L"Accept: application/json\r\nAuthorization: Bearer " + wKey + L"\r\n")
+        : (L"Content-Type: application/json\r\nAccept: application/json\r\nAuthorization: Bearer " + wKey + L"\r\n");
+
+    LPVOID pBody = body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.c_str();
+    DWORD bodyLen = body.empty() ? 0 : (DWORD)body.size();
+
+    BOOL ok = WinHttpSendRequest(hRequest, headers.c_str(), (DWORD)-1L, pBody, bodyLen, bodyLen, 0);
+    if (ok && WinHttpReceiveResponse(hRequest, nullptr)) {
+        DWORD statusSize = sizeof(*outStatus);
+        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, outStatus, &statusSize, WINHTTP_NO_HEADER_INDEX);
+
+        DWORD dwSize = 0;
+        do {
+            WinHttpQueryDataAvailable(hRequest, &dwSize);
+            if (!dwSize) break;
+            std::vector<char> buffer(dwSize + 1, 0);
+            DWORD dwDownloaded = 0;
+            if (WinHttpReadData(hRequest, buffer.data(), dwSize, &dwDownloaded)) {
+                outResponse->append(buffer.data(), dwDownloaded);
+            }
+        } while (dwSize > 0);
+    } else {
+        *outErr = GetLastError();
+    }
+
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    return (*outStatus != 0);
+}
+
+std::vector<std::string> ParseModelIds(const std::string& json) {
+    std::vector<std::string> primary, other;
+    size_t searchPos = json.find("\"data\"");
+    if (searchPos == std::string::npos) searchPos = 0;
+
+    while (searchPos < json.size()) {
+        size_t nextPos = 0;
+        std::string id = SanitizeToken(ExtractJsonStringAfter(json, searchPos, "id", &nextPos));
+        if (nextPos == 0 || id.empty()) break;
+        searchPos = nextPos;
+
+        std::string lower = ToLowerSafe(id);
+        if (lower == "list" || lower == "model") continue;
+        if (std::find(primary.begin(), primary.end(), id) != primary.end() ||
+            std::find(other.begin(), other.end(), id) != other.end()) continue;
+
+        bool nonChat = (lower.find("whisper") != std::string::npos ||
+                        lower.find("tts") != std::string::npos ||
+                        lower.find("orpheus") != std::string::npos ||
+                        lower.find("playai") != std::string::npos ||
+                        lower.find("guard") != std::string::npos);
+        if (nonChat) other.push_back(id);
+        else primary.push_back(id);
+    }
+
+    std::sort(primary.begin(), primary.end());
+    std::sort(other.begin(), other.end());
+    primary.insert(primary.end(), other.begin(), other.end());
+    return primary;
+}
+
+void FetchGroqModelsAsync(const std::string& apiKey) {
+    if (g_FetchingModels.exchange(true)) return;
+
+    std::thread([apiKey]() {
+        struct Guard {
+            ~Guard() { g_FetchingModels.store(false); }
+        } guard;
+
+        if (!g_Running.load()) return;
+        std::string cleanKey = SanitizeToken(apiKey);
+        if (cleanKey.empty() || cleanKey.find("MASUKKAN_API_KEY") != std::string::npos) {
+            SetLastStatus("Error: Isi API Key Groq dulu sebelum mengambil model.");
+            EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] Isi API Key Groq dulu sebelum ambil model.");
+            return;
+        }
+
+        DWORD statusCode = 0, lastErr = 0;
+        std::string response;
+        PerformGroqHttp(L"GET", L"/openai/v1/models", cleanKey, "", &statusCode, &lastErr, &response);
+
+        if (statusCode != 200) {
+            std::string apiErr = ExtractJsonStringAfter(response, 0, "message");
+            char errLog[320];
+            if (statusCode == 0) {
+                snprintf(errLog, sizeof(errLog), "Ambil model gagal (winhttp err=%lu).", lastErr);
+            } else {
+                snprintf(errLog, sizeof(errLog), "Groq /models HTTP %lu: %s", statusCode, apiErr.empty() ? "unknown" : apiErr.c_str());
+            }
+            WriteLog(errLog);
+            SetLastStatus(errLog);
+            EnqueueLocalMsg(0xFFFF5555, std::string("[ATranslate] ") + errLog);
+            return;
+        }
+
+        std::vector<std::string> models = ParseModelIds(response);
+        if (models.empty()) {
+            WriteLog("Groq /models HTTP 200 tetapi daftar model kosong.");
+            SetLastStatus("Tidak ada model ditemukan untuk API key ini.");
+            EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] Daftar model Groq kosong untuk API key ini.");
+            return;
+        }
+
+        std::string joined;
+        for (size_t i = 0; i < models.size(); ++i) {
+            if (i > 0) joined += ", ";
+            joined += models[i];
+        }
+        WriteLog("Groq models (" + std::to_string(models.size()) + "): " + joined);
+
+        {
+            std::lock_guard<std::mutex> lock(g_ConfigMutex);
+            g_FetchedModels = models;
+            g_LastStatus = "Ditemukan " + std::to_string(models.size()) + " model! Pilih di dropdown lalu klik Simpan.";
+        }
+        EnqueueLocalMsg(0xFF00FF00, "[ATranslate] Berhasil ambil " + std::to_string(models.size()) + " model dari Groq. Pilih di /tmenu!");
+    }).detach();
 }
 
 std::string TranslateText(const std::string& input, TranslateStyle style, size_t maxLen, bool* outSuccess = nullptr) {
@@ -678,51 +851,9 @@ std::string TranslateText(const std::string& input, TranslateStyle style, size_t
         return SanitizeOutput(input, maxLen);
     }
 
-    HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 SAMPAutoTranslate/2.1",
-                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                     WINHTTP_NO_PROXY_NAME,
-                                     WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) {
-        char ebuf[96];
-        snprintf(ebuf, sizeof(ebuf), "WinHttpOpen failed err=%lu", GetLastError());
-        WriteLog(ebuf);
-        SetLastStatus(ebuf);
-        EnqueueLocalMsg(0xFFFF5555, std::string("[ATranslate] ") + ebuf);
-        return SanitizeOutput(input, maxLen);
-    }
-
-    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
-        protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
-    }
-    WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 8000);
-
-    HINTERNET hConnect = WinHttpConnect(hSession, L"api.groq.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hConnect) {
-        DWORD err = GetLastError();
-        WinHttpCloseHandle(hSession);
-        char ebuf[96];
-        snprintf(ebuf, sizeof(ebuf), "WinHttpConnect failed err=%lu", err);
-        WriteLog(ebuf);
-        SetLastStatus(ebuf);
-        EnqueueLocalMsg(0xFFFF5555, std::string("[ATranslate] ") + ebuf);
-        return SanitizeOutput(input, maxLen);
-    }
-
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", L"/openai/v1/chat/completions",
-                                            nullptr, WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                            WINHTTP_FLAG_SECURE);
-    if (!hRequest) {
-        DWORD err = GetLastError();
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        char ebuf[96];
-        snprintf(ebuf, sizeof(ebuf), "WinHttpOpenRequest failed err=%lu", err);
-        WriteLog(ebuf);
-        SetLastStatus(ebuf);
-        EnqueueLocalMsg(0xFFFF5555, std::string("[ATranslate] ") + ebuf);
+    if (model.empty()) {
+        SetLastStatus("Error: Model belum dipilih. Klik 'Ambil Daftar Model dari Groq'.");
+        EnqueueLocalMsg(0xFFFFAA00, "[ATranslate] Model belum dipilih! Klik Ambil Daftar Model di /tmenu.");
         return SanitizeOutput(input, maxLen);
     }
 
@@ -731,37 +862,9 @@ std::string TranslateText(const std::string& input, TranslateStyle style, size_t
         R"("},{"role":"user","content":")" + EscapeJson(input) +
         R"("}],"temperature":0.6,"max_tokens":120})";
 
-    std::wstring wKey(apiKey.begin(), apiKey.end());
-    std::wstring headers = L"Content-Type: application/json\r\nAccept: application/json\r\nAuthorization: Bearer " + wKey + L"\r\n";
-
-    BOOL ok = WinHttpSendRequest(hRequest, headers.c_str(), (DWORD)-1L,
-                                 (LPVOID)body.c_str(), (DWORD)body.size(), (DWORD)body.size(), 0);
-    DWORD statusCode = 0;
-    DWORD lastErr = 0;
+    DWORD statusCode = 0, lastErr = 0;
     std::string response;
-
-    if (ok && WinHttpReceiveResponse(hRequest, nullptr)) {
-        DWORD statusSize = sizeof(statusCode);
-        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-
-        DWORD dwSize = 0;
-        do {
-            WinHttpQueryDataAvailable(hRequest, &dwSize);
-            if (!dwSize) break;
-            std::vector<char> buffer(dwSize + 1, 0);
-            DWORD dwDownloaded = 0;
-            if (WinHttpReadData(hRequest, buffer.data(), dwSize, &dwDownloaded)) {
-                response.append(buffer.data(), dwDownloaded);
-            }
-        } while (dwSize > 0);
-    } else {
-        lastErr = GetLastError();
-    }
-
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
+    PerformGroqHttp(L"POST", L"/openai/v1/chat/completions", apiKey, body, &statusCode, &lastErr, &response);
 
     if (statusCode != 200) {
         std::string apiErr = ExtractJsonStringAfter(response, 0, "message");
@@ -850,7 +953,6 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
     std::string trimmed = Trim(cmdStr);
     std::string lowerCmd = ToLowerSafe(trimmed);
 
-    // Command: /tmenu
     if (lowerCmd == "/tmenu") {
         bool nextState = !g_MenuOpen.load();
         g_MenuOpen.store(nextState);
@@ -858,38 +960,19 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
         return;
     }
 
-    // Command: /atranslate [mode]
     if (lowerCmd == "/atranslate" || lowerCmd.rfind("/atranslate ", 0) == 0) {
         std::string arg = "";
         if (lowerCmd.size() > 12) arg = Trim(lowerCmd.substr(12));
 
-        if (arg == "off") {
-            g_CurrentStyle.store(TranslateStyle::OFF);
-            AddClientMessage(0xFFFFAA00, "[ATranslate] Auto translate dimatikan.");
-            WriteLog("Mode changed -> OFF");
-        } else if (arg == "gangster") {
-            g_CurrentStyle.store(TranslateStyle::GANGSTER);
-            AddClientMessage(0xFF00FF00, "[ATranslate] Mode aktif: Gangster");
-            WriteLog("Mode changed -> Gangster");
-        } else if (arg == "formal") {
-            g_CurrentStyle.store(TranslateStyle::FORMAL);
-            AddClientMessage(0xFF00FF00, "[ATranslate] Mode aktif: Formal");
-            WriteLog("Mode changed -> Formal");
-        } else if (arg == "biker") {
-            g_CurrentStyle.store(TranslateStyle::BIKER);
-            AddClientMessage(0xFF00FF00, "[ATranslate] Mode aktif: Biker");
-            WriteLog("Mode changed -> Biker");
-        } else if (arg == "faction") {
-            g_CurrentStyle.store(TranslateStyle::FACTION);
-            AddClientMessage(0xFF00FF00, "[ATranslate] Mode aktif: Faction");
-            WriteLog("Mode changed -> Faction");
-        } else {
-            AddClientMessage(0xFFFFFFFF, "Gunakan: /atranslate [gangster/formal/biker/faction/off]");
-        }
+        if (arg == "off")           SetMode(TranslateStyle::OFF, "/atranslate");
+        else if (arg == "gangster") SetMode(TranslateStyle::GANGSTER, "/atranslate");
+        else if (arg == "formal")   SetMode(TranslateStyle::FORMAL, "/atranslate");
+        else if (arg == "biker")    SetMode(TranslateStyle::BIKER, "/atranslate");
+        else if (arg == "faction")  SetMode(TranslateStyle::FACTION, "/atranslate");
+        else AddClientMessage(0xFFFFFFFF, "Gunakan: /atranslate [gangster/formal/biker/faction/off]");
         return;
     }
 
-    // Intercept /me dan /do
     TranslateStyle style = g_CurrentStyle.load();
     if (style != TranslateStyle::OFF && (lowerCmd.rfind("/me ", 0) == 0 || lowerCmd.rfind("/do ", 0) == 0)) {
         std::string prefix = trimmed.substr(0, 4);
@@ -915,16 +998,12 @@ void __fastcall Hook_SendCmd(void* thisPtr, void* edx, const char* szCmd) {
 // CURSOR HOOKS (FIX KURSOR MACET DI /tmenu)
 // ==========================================
 BOOL WINAPI Hook_SetCursorPos(int X, int Y) {
-    if (g_Running.load() && g_MenuOpen.load()) {
-        return TRUE;
-    }
+    if (g_Running.load() && g_MenuOpen.load()) return TRUE;
     return oSetCursorPos ? oSetCursorPos(X, Y) : FALSE;
 }
 
 BOOL WINAPI Hook_ClipCursor(const RECT* lpRect) {
-    if (g_Running.load() && g_MenuOpen.load() && lpRect != nullptr) {
-        return TRUE;
-    }
+    if (g_Running.load() && g_MenuOpen.load() && lpRect != nullptr) return TRUE;
     return oClipCursor ? oClipCursor(lpRect) : FALSE;
 }
 
@@ -944,7 +1023,6 @@ LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam
             return 0;
         }
         if (uMsg == WM_SETCURSOR) {
-            // Hindari kursor ganda/kedip: biarkan ImGui render kursor DX9
             SetCursor(nullptr);
             return TRUE;
         }
@@ -996,8 +1074,16 @@ void FlushSendQueue() {
 }
 
 void RenderTranslateMenu() {
+    std::vector<std::string> modelsCopy;
+    std::string statusCopy;
+    {
+        std::lock_guard<std::mutex> lock(g_ConfigMutex);
+        modelsCopy = g_FetchedModels;
+        statusCopy = g_LastStatus;
+    }
+
     bool open = true;
-    ImGui::SetNextWindowSize(ImVec2(375, 420), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(390, 470), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Auto-Translate (/tmenu)", &open, ImGuiWindowFlags_NoCollapse)) {
         TranslateStyle cur = g_CurrentStyle.load();
         ImGui::Text("Mode Aktif : %s", GetStyleName(cur).c_str());
@@ -1007,11 +1093,11 @@ void RenderTranslateMenu() {
                     g_HasSampAddon ? "ON" : "NO");
         ImGui::Separator();
 
-        if (ImGui::Button("OFF", ImVec2(-1, 24)))      g_CurrentStyle.store(TranslateStyle::OFF);
-        if (ImGui::Button("Gangster", ImVec2(-1, 24))) g_CurrentStyle.store(TranslateStyle::GANGSTER);
-        if (ImGui::Button("Formal", ImVec2(-1, 24)))   g_CurrentStyle.store(TranslateStyle::FORMAL);
-        if (ImGui::Button("Biker", ImVec2(-1, 24)))    g_CurrentStyle.store(TranslateStyle::BIKER);
-        if (ImGui::Button("Faction", ImVec2(-1, 24)))  g_CurrentStyle.store(TranslateStyle::FACTION);
+        if (ImGui::Button("OFF", ImVec2(-1, 24)))      SetMode(TranslateStyle::OFF, "menu");
+        if (ImGui::Button("Gangster", ImVec2(-1, 24))) SetMode(TranslateStyle::GANGSTER, "menu");
+        if (ImGui::Button("Formal", ImVec2(-1, 24)))   SetMode(TranslateStyle::FORMAL, "menu");
+        if (ImGui::Button("Biker", ImVec2(-1, 24)))    SetMode(TranslateStyle::BIKER, "menu");
+        if (ImGui::Button("Faction", ImVec2(-1, 24)))  SetMode(TranslateStyle::FACTION, "menu");
 
         ImGui::Separator();
         ImGui::Text("Groq API Key:");
@@ -1020,21 +1106,40 @@ void RenderTranslateMenu() {
         ImGui::InputText("##apikey", g_ApiKeyBuf, sizeof(g_ApiKeyBuf), keyFlags);
         ImGui::Checkbox("Tampilkan key", &g_ShowKey);
 
-        ImGui::Text("Model Groq:");
+        bool fetching = g_FetchingModels.load();
+        if (ImGui::Button(fetching ? "Mengambil model..." : "Ambil Daftar Model dari Groq", ImVec2(-1, 24)) && !fetching) {
+            std::string keyNow = SanitizeToken(g_ApiKeyBuf);
+            if (keyNow.empty()) {
+                std::lock_guard<std::mutex> lock(g_ConfigMutex);
+                keyNow = g_ApiKey;
+            }
+            SetLastStatus("Mengambil daftar model aktif dari Groq...");
+            FetchGroqModelsAsync(keyNow);
+        }
+
+        if (!modelsCopy.empty()) {
+            ImGui::Text("Pilih Model Aktif:");
+            ImGui::SetNextItemWidth(-1);
+            const char* preview = (g_ModelBuf[0] != '\0') ? g_ModelBuf : "-- Pilih Model --";
+            if (ImGui::BeginCombo("##modelcombo", preview)) {
+                for (size_t i = 0; i < modelsCopy.size(); ++i) {
+                    bool selected = (modelsCopy[i] == g_ModelBuf);
+                    if (ImGui::Selectable(modelsCopy[i].c_str(), selected)) {
+                        strncpy_s(g_ModelBuf, modelsCopy[i].c_str(), sizeof(g_ModelBuf) - 1);
+                    }
+                    if (selected) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+        }
+
+        ImGui::Text("Model Groq (manual / terpilih):");
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##model", g_ModelBuf, sizeof(g_ModelBuf));
-        if (ImGui::Button("8B Instant", ImVec2(170, 22))) {
-            strncpy_s(g_ModelBuf, "llama-3.1-8b-instant", sizeof(g_ModelBuf) - 1);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("70B Versatile", ImVec2(170, 22))) {
-            strncpy_s(g_ModelBuf, "llama-3.3-70b-versatile", sizeof(g_ModelBuf) - 1);
-        }
 
         if (ImGui::Button("Simpan ke AutoTranslate.ini", ImVec2(-1, 24))) {
             std::string cleanKey   = SanitizeToken(g_ApiKeyBuf);
             std::string cleanModel = SanitizeToken(g_ModelBuf);
-            if (cleanModel.empty()) cleanModel = "llama-3.1-8b-instant";
             {
                 std::lock_guard<std::mutex> lock(g_ConfigMutex);
                 g_ApiKey = cleanKey;
@@ -1048,6 +1153,14 @@ void RenderTranslateMenu() {
         }
 
         if (ImGui::Button("Tes Translate (Groq)", ImVec2(-1, 24))) {
+            // Gunakan isi kotak terbaru agar tidak perlu lupa klik Simpan saat mengetes
+            std::string cleanKey   = SanitizeToken(g_ApiKeyBuf);
+            std::string cleanModel = SanitizeToken(g_ModelBuf);
+            if (!cleanKey.empty() && !cleanModel.empty()) {
+                std::lock_guard<std::mutex> lock(g_ConfigMutex);
+                g_ApiKey = cleanKey;
+                g_Model  = cleanModel;
+            }
             TranslateStyle testStyle = (cur == TranslateStyle::OFF) ? TranslateStyle::FORMAL : cur;
             SetLastStatus("Menguji koneksi ke Groq...");
             std::thread([testStyle]() {
@@ -1061,11 +1174,6 @@ void RenderTranslateMenu() {
         }
 
         ImGui::Separator();
-        std::string statusCopy;
-        {
-            std::lock_guard<std::mutex> lock(g_ConfigMutex);
-            statusCopy = g_LastStatus;
-        }
         ImGui::TextWrapped("Status: %s", statusCopy.c_str());
         ImGui::Text("Chat: %s (0x%lX %s) | Cmd: %s",
                     g_SendChatHooked ? "OK" : "OFF",
@@ -1214,7 +1322,7 @@ bool GetD3D9Addresses(void** outEndScene, void** outReset) {
 void MainThread(HMODULE hModule) {
     InitPaths();
     { std::ofstream f(g_LogPath, std::ios::trunc); }
-    WriteLog("AutoTranslate.asi v2.1 loaded.");
+    WriteLog("AutoTranslate.asi v2.2 loaded.");
 
     while (g_Running.load() && (g_SampBase = (DWORD)GetModuleHandleA("samp.dll")) == 0) {
         Sleep(200);
@@ -1242,7 +1350,6 @@ void MainThread(HMODULE hModule) {
         return;
     }
 
-    // Hook SetCursorPos & ClipCursor supaya kursor bebas saat /tmenu terbuka
     HMODULE hUser32 = GetModuleHandleA("user32.dll");
     if (hUser32) {
         void* pSetCursorPos = (void*)GetProcAddress(hUser32, "SetCursorPos");
@@ -1261,7 +1368,6 @@ void MainThread(HMODULE hModule) {
         WriteLog(curLog);
     }
 
-    // Hook D3D9 EndScene & Reset
     void* pEndScene = nullptr;
     void* pReset = nullptr;
     if (!GetD3D9Addresses(&pEndScene, &pReset)) {
@@ -1285,7 +1391,6 @@ void MainThread(HMODULE hModule) {
         WriteLog(logBuf);
     }
 
-    // Hook CInput::Send
     DWORD sendCmdAddr = g_SampBase + g_Offsets.sendCmd;
     BYTE bCmd = 0;
     if (SafeReadByte(sendCmdAddr, &bCmd)) {
@@ -1299,7 +1404,6 @@ void MainThread(HMODULE hModule) {
         WriteLog("ERROR: SendCmd address not executable!");
     }
 
-    // Auto-resolve & Hook CLocalPlayer::Chat (chat biasa)
     DWORD sendChatAddr = ResolveSendChatAddress(sendCmdAddr, sendChatOverride, &g_SendChatIsCdecl);
     g_HookedSendChatRva = sendChatAddr - g_SampBase;
     BYTE bChat = 0;
