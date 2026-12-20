@@ -1,814 +1,469 @@
-#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winhttp.h>
+#include <wincrypt.h>
 #include <d3d9.h>
 #include <string>
 #include <vector>
+#include <map>
+#include <regex>
 #include <thread>
-#include <chrono>
-#include <fstream>
+#include <mutex>
 #include <sstream>
+#include <fstream>
 #include <algorithm>
-#include <cctype>
-#include <cmath>
-#include <iomanip>
-#include <cstring>
 
-#include "imgui/imgui.h"
-#include "imgui/backends/imgui_impl_dx9.h"
-#include "imgui/backends/imgui_impl_win32.h"
-#include "sampapi/0.3.DL-1/CChat.h"
-#include "sampapi/0.3.DL-1/CInput.h"
-#include "sampapi/0.3.DL-1/CGame.h"
+#include "imgui.h"
+#include "imgui_impl_dx9.h"
+#include "imgui_impl_win32.h"
+#include "kiero.h"
 
-extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+#include "sampapi/CChat.h"
+#include "sampapi/CInput.h"
+#include "sampapi/CGame.h"
 
-typedef long(__stdcall* EndScene_t)(LPDIRECT3DDEVICE9);
-typedef long(__stdcall* Reset_t)(LPDIRECT3DDEVICE9, D3DPRESENT_PARAMETERS*);
-typedef LRESULT(CALLBACK* WNDPROC)(HWND, UINT, WPARAM, LPARAM);
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "d3d9.lib")
 
-static EndScene_t oEndScene = nullptr;
-static Reset_t oReset = nullptr;
-static WNDPROC oWndProc = nullptr;
-static void** pVTable = nullptr;
-static HWND window = nullptr;
-static bool init = false;
+namespace samp = sampapi::v03dl;
 
-// State UI
-static bool showGUI = false;
-static bool lastShowGUI = false;
-static int currentTab = 0;
-
-// Kalkulator
-static char kalkulatorInput[512] = "";
-static std::string kalkulatorHasil = "";
-
-// Penghasilan
-static char penghasilanInput[128] = "";
-static long long totalPenghasilan = 0;
-
-// Component
-static char componentInput[128] = "";
-static long long totalComponent = 0;
-
-// RGB UI
-static int uiColorR = 255;
-static int uiColorG = 200;
-static int uiColorB = 80;
-
-// Save File Path (disimpan sejajar dengan file .asi / folder GTA SA)
-static std::string saveFile = "mechanic_save.txt";
-static bool isProcessingDo = false;
-static bool isSendingChat = false;
-
-// =========================
-// HELPER FUNCTIONS
-// =========================
-ImVec4 rgb(int r, int g, int b, int a = 255) {
-    return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
-}
-
-void SendCommand(const std::string& text) {
-    if (text.empty()) return;
-
-    auto input = sampapi::v03dl::RefInputBox();
-    if (!input) return;
-
-    if (text[0] == '/') {
-        input->Send(text.c_str());
-        return;
-    }
-
-    if (isSendingChat) return;
-    isSendingChat = true;
-
-    if (OpenClipboard(nullptr)) {
-        EmptyClipboard();
-        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
-        if (hMem) {
-            void* pMem = GlobalLock(hMem);
-            if (pMem) {
-                memcpy(pMem, text.c_str(), text.size() + 1);
-                GlobalUnlock(hMem);
-                if (!SetClipboardData(CF_TEXT, hMem)) {
-                    GlobalFree(hMem);
-                }
-            } else {
-                GlobalFree(hMem);
-            }
-        }
-        CloseClipboard();
-    }
-
-    std::thread([]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-        // Tekan 'T' untuk buka chat
-        keybd_event('T', 0, 0, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        keybd_event('T', 0, KEYEVENTF_KEYUP, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
-
-        // Ctrl+V
-        keybd_event(VK_CONTROL, 0, 0, 0);
-        keybd_event('V', 0, 0, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        keybd_event('V', 0, KEYEVENTF_KEYUP, 0);
-        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
-
-        // Enter
-        keybd_event(VK_RETURN, 0, 0, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0);
-
-        isSendingChat = false;
-    }).detach();
-}
-
-void SendWelcomeMSG() {
-    SendCommand("Selamat datang di Midnight Street Garage! Ada yang bisa kami bantu untuk kendaraan anda?");
-}
-
-void SendThanksMSG() {
-    SendCommand("Terima kasih telah mempercayakan kendaraan anda di Midnight Street Garage. Hati-hati di jalan!");
-}
-
-void AddChatMsg(const std::string& text, DWORD color = 0xFFFFD700) {
-    auto chat = sampapi::v03dl::RefChat();
-    if (chat) {
-        chat->AddMessage(color, text.c_str());
-    }
-}
-
-std::string FormatNumber(double val) {
-    if (std::floor(val) == val) {
-        return std::to_string(static_cast<long long>(val));
-    }
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(2) << val;
-    std::string s = oss.str();
-    s.erase(s.find_last_not_of('0') + 1, std::string::npos);
-    if (!s.empty() && s.back() == '.') s.pop_back();
-    return s;
-}
-
-// =========================
-// SIMPLE MATH EVALUATOR
-// (Pengganti load("return " .. expr) di Lua)
-// =========================
-class ExprParser {
-    const char* s;
-    void skipSpaces() { while (*s && std::isspace(static_cast<unsigned char>(*s))) ++s; }
-
-    double parseNumber() {
-        skipSpaces();
-        char* end = nullptr;
-        double val = std::strtod(s, &end);
-        if (end == s) throw std::runtime_error("Invalid number");
-        s = end;
-        return val;
-    }
-
-    double parseFactor() {
-        skipSpaces();
-        if (*s == '(') {
-            ++s;
-            double val = parseExpr();
-            skipSpaces();
-            if (*s != ')') throw std::runtime_error("Missing )");
-            ++s;
-            return val;
-        }
-        if (*s == '+') { ++s; return parseFactor(); }
-        if (*s == '-') { ++s; return -parseFactor(); }
-        return parseNumber();
-    }
-
-    double parseTerm() {
-        double val = parseFactor();
-        while (true) {
-            skipSpaces();
-            if (*s == '*') { ++s; val *= parseFactor(); }
-            else if (*s == '/') {
-                ++s;
-                double d = parseFactor();
-                if (d == 0.0) throw std::runtime_error("Div by zero");
-                val /= d;
-            } else break;
-        }
-        return val;
-    }
-
-    double parseExpr() {
-        double val = parseTerm();
-        while (true) {
-            skipSpaces();
-            if (*s == '+') { ++s; val += parseTerm(); }
-            else if (*s == '-') { ++s; val -= parseTerm(); }
-            else break;
-        }
-        return val;
-    }
-
-public:
-    double eval(const std::string& expr) {
-        s = expr.c_str();
-        double val = parseExpr();
-        skipSpaces();
-        if (*s != '\0') throw std::runtime_error("Unexpected char");
-        return val;
-    }
+// ============================================================
+// CONFIG & STATE
+// ============================================================
+struct Config {
+    bool enabled = true;
+    std::string provider = "gemini";     // gemini, groq, openai, cloudflare, mistral
+    std::string mode = "both";           // outgoing, incoming, both
+    std::string grammar = "rp";          // off, basic, rp
+    std::string actionStyle = "follow";  // follow, formal, casual
+    std::string descStyle = "follow";    // follow, formal, casual
+    std::string accent = "";
+    std::string style = "";
+    std::string traits = "";
+    std::string apiKey = "";             // decrypted in memory
+    std::string cfAccountId = "";
 };
 
-// =========================
-// SAVE / LOAD DATA
-// =========================
-void SaveData() {
-    std::ofstream file(saveFile, std::ios::trunc);
-    if (file.is_open()) {
-        file << totalPenghasilan << "\n";
-        file << totalComponent << "\n";
-        file << uiColorR << "\n";
-        file << uiColorG << "\n";
-        file << uiColorB;
-        file.close();
+struct CharacterProfile {
+    std::string accent;
+    std::string style;
+    std::string traits;
+    std::string grammar;
+    std::string actionStyle;
+    std::string descStyle;
+};
+
+static Config g_cfg;
+static std::map<std::string, CharacterProfile> g_profiles;
+static bool g_showMenu = false;
+static bool g_imguiInit = false;
+static char g_apiKeyInput[256] = "";
+static char g_accentInput[128] = "";
+static char g_styleInput[256] = "";
+static char g_traitsInput[256] = "";
+static std::string g_iniPath = "JGRPTranslator.ini";
+static std::string g_profilesPath = "JGRPTranslator_profiles.ini";
+
+// ============================================================
+// WINDOWS DPAPI PROTECTION
+// ============================================================
+static std::string Base64Encode(const BYTE* data, DWORD len) {
+    DWORD outLen = 0;
+    CryptBinaryToStringA(data, len, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &outLen);
+    std::string out(outLen, '\0');
+    CryptBinaryToStringA(data, len, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, &out[0], &outLen);
+    out.resize(outLen ? outLen - 1 : 0);
+    return out;
+}
+
+static std::vector<BYTE> Base64Decode(const std::string& b64) {
+    DWORD outLen = 0;
+    CryptStringToBinaryA(b64.c_str(), 0, CRYPT_STRING_BASE64, nullptr, &outLen, nullptr, nullptr);
+    std::vector<BYTE> out(outLen);
+    if (outLen > 0)
+        CryptStringToBinaryA(b64.c_str(), 0, CRYPT_STRING_BASE64, out.data(), &outLen, nullptr, nullptr);
+    return out;
+}
+
+static std::string ProtectSecret(const std::string& plain) {
+    if (plain.empty()) return "";
+    DATA_BLOB in{ (DWORD)plain.size(), (BYTE*)plain.data() };
+    DATA_BLOB out{};
+    if (!CryptProtectData(&in, L"JGRPTranslatorKey", nullptr, nullptr, nullptr, 0, &out))
+        return "";
+    std::string enc = Base64Encode(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return enc;
+}
+
+static std::string UnprotectSecret(const std::string& enc) {
+    if (enc.empty()) return "";
+    auto raw = Base64Decode(enc);
+    if (raw.empty()) return "";
+    DATA_BLOB in{ (DWORD)raw.size(), raw.data() };
+    DATA_BLOB out{};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, 0, &out))
+        return "";
+    std::string plain((char*)out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return plain;
+}
+
+// ============================================================
+// CHAT & INI HELPERS
+// ============================================================
+static void AddChat(const std::string& msg) {
+    if (auto chat = samp::RefChat()) {
+        chat->AddMessage(0x00FFCCFF, ("[JGRP-TR] " + msg).c_str());
     }
 }
 
-void LoadData() {
-    std::ifstream file(saveFile);
-    if (file.is_open()) {
-        long long income = 0, comp = 0;
-        int r = 255, g = 200, b = 80;
-        if (file >> income >> comp >> r >> g >> b) {
-            totalPenghasilan = income;
-            totalComponent = comp;
-            uiColorR = std::clamp(r, 0, 255);
-            uiColorG = std::clamp(g, 0, 255);
-            uiColorB = std::clamp(b, 0, 255);
-        }
-        file.close();
-    } else {
-        totalPenghasilan = 0;
-        totalComponent = 0;
-        uiColorR = 255;
-        uiColorG = 200;
-        uiColorB = 80;
-        SaveData();
-    }
+static void SaveConfig() {
+    WritePrivateProfileStringA("General", "Enabled", g_cfg.enabled ? "1" : "0", g_iniPath.c_str());
+    WritePrivateProfileStringA("General", "Provider", g_cfg.provider.c_str(), g_iniPath.c_str());
+    WritePrivateProfileStringA("General", "Mode", g_cfg.mode.c_str(), g_iniPath.c_str());
+    WritePrivateProfileStringA("General", "Grammar", g_cfg.grammar.c_str(), g_iniPath.c_str());
+    WritePrivateProfileStringA("General", "ActionStyle", g_cfg.actionStyle.c_str(), g_iniPath.c_str());
+    WritePrivateProfileStringA("General", "DescriptionStyle", g_cfg.descStyle.c_str(), g_iniPath.c_str());
+    WritePrivateProfileStringA("General", "Accent", g_cfg.accent.c_str(), g_iniPath.c_str());
+    WritePrivateProfileStringA("General", "Style", g_cfg.style.c_str(), g_iniPath.c_str());
+    WritePrivateProfileStringA("General", "Traits", g_cfg.traits.c_str(), g_iniPath.c_str());
+    WritePrivateProfileStringA("General", "ProtectedApiKey", ProtectSecret(g_cfg.apiKey).c_str(), g_iniPath.c_str());
 }
 
-// =========================
-// STYLE
-// =========================
-void ApplyStyle() {
-    ImGuiStyle& style = ImGui::GetStyle();
-
-    style.WindowPadding  = ImVec2(10, 10);
-    style.FramePadding   = ImVec2(6, 5);
-    style.ItemSpacing    = ImVec2(6, 6);
-    style.WindowRounding = 10.0f;
-    style.FrameRounding  = 6.0f;
-    style.ScrollbarSize  = 10.0f;
-    style.GrabRounding   = 6.0f;
-
-    style.Colors[ImGuiCol_WindowBg]         = rgb(20, 20, 25, 240);
-    style.Colors[ImGuiCol_Border]           = rgb(uiColorR, uiColorG, uiColorB);
-    style.Colors[ImGuiCol_BorderShadow]     = rgb(0, 0, 0, 180);
-    style.Colors[ImGuiCol_Text]             = rgb(255, 225, 150);
-
-    style.Colors[ImGuiCol_TitleBg]          = rgb(25, 20, 15);
-    style.Colors[ImGuiCol_TitleBgActive]    = rgb(35, 25, 20);
-    style.Colors[ImGuiCol_TitleBgCollapsed] = rgb(25, 20, 15);
-
-    style.Colors[ImGuiCol_Button] = rgb(
-        std::max(uiColorR - 60, 0),
-        std::max(uiColorG - 60, 0),
-        std::max(uiColorB - 60, 0),
-        255
-    );
-    style.Colors[ImGuiCol_ButtonHovered] = rgb(uiColorR, uiColorG, uiColorB, 255);
-    style.Colors[ImGuiCol_ButtonActive]  = rgb(
-        std::min(uiColorR + 30, 255),
-        std::min(uiColorG + 30, 255),
-        std::min(uiColorB + 30, 255),
-        255
-    );
+static void LoadConfig() {
+    char buf[512];
+    g_cfg.enabled = GetPrivateProfileIntA("General", "Enabled", 1, g_iniPath.c_str()) != 0;
+    GetPrivateProfileStringA("General", "Provider", "gemini", buf, sizeof(buf), g_iniPath.c_str()); g_cfg.provider = buf;
+    GetPrivateProfileStringA("General", "Mode", "both", buf, sizeof(buf), g_iniPath.c_str()); g_cfg.mode = buf;
+    GetPrivateProfileStringA("General", "Grammar", "rp", buf, sizeof(buf), g_iniPath.c_str()); g_cfg.grammar = buf;
+    GetPrivateProfileStringA("General", "ActionStyle", "follow", buf, sizeof(buf), g_iniPath.c_str()); g_cfg.actionStyle = buf;
+    GetPrivateProfileStringA("General", "DescriptionStyle", "follow", buf, sizeof(buf), g_iniPath.c_str()); g_cfg.descStyle = buf;
+    GetPrivateProfileStringA("General", "Accent", "", buf, sizeof(buf), g_iniPath.c_str()); g_cfg.accent = buf;
+    GetPrivateProfileStringA("General", "Style", "", buf, sizeof(buf), g_iniPath.c_str()); g_cfg.style = buf;
+    GetPrivateProfileStringA("General", "Traits", "", buf, sizeof(buf), g_iniPath.c_str()); g_cfg.traits = buf;
+    GetPrivateProfileStringA("General", "ProtectedApiKey", "", buf, sizeof(buf), g_iniPath.c_str());
+    g_cfg.apiKey = UnprotectSecret(buf);
 }
 
-// =========================
-// COMMAND HANDLER
-// =========================
-void __cdecl CmdLmeka(const char* params) {
-    showGUI = !showGUI;
+// ============================================================
+// PROFIL MANAGEMENT
+// ============================================================
+static void SaveProfile(const std::string& name) {
+    CharacterProfile p{ g_cfg.accent, g_cfg.style, g_cfg.traits, g_cfg.grammar, g_cfg.actionStyle, g_cfg.descStyle };
+    g_profiles[name] = p;
+    WritePrivateProfileStringA(name.c_str(), "Accent", p.accent.c_str(), g_profilesPath.c_str());
+    WritePrivateProfileStringA(name.c_str(), "Style", p.style.c_str(), g_profilesPath.c_str());
+    WritePrivateProfileStringA(name.c_str(), "Traits", p.traits.c_str(), g_profilesPath.c_str());
+    WritePrivateProfileStringA(name.c_str(), "Grammar", p.grammar.c_str(), g_profilesPath.c_str());
+    WritePrivateProfileStringA(name.c_str(), "ActionStyle", p.actionStyle.c_str(), g_profilesPath.c_str());
+    WritePrivateProfileStringA(name.c_str(), "DescriptionStyle", p.descStyle.c_str(), g_profilesPath.c_str());
 }
 
-// =========================
-// WNDPROC HOOK
-// =========================
-LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-    // Hotkey F2 dan F3 (jalan kapan saja selama tidak sedang mengetik di chat/input)
-    if (uMsg == WM_KEYDOWN && !(lParam & 0x40000000)) {
-        auto input = sampapi::v03dl::RefInputBox();
-        bool chatOpen = (input && input->m_bEnabled);
-        bool imguiTyping = (init && showGUI && ImGui::GetIO().WantTextInput);
-
-        if (!chatOpen && !imguiTyping) {
-            if (wParam == VK_F2) {
-                SendWelcomeMSG();
-                return TRUE;
-            }
-            if (wParam == VK_F3) {
-                SendThanksMSG();
-                return TRUE;
-            }
-        }
-    }
-
-    if (showGUI) {
-        if (uMsg == WM_SETCURSOR) {
-            SetCursor(nullptr);
-            return TRUE;
-        }
-
-        ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam);
-
-        ImGuiIO& io = ImGui::GetIO();
-        if (io.WantCaptureMouse &&
-            (uMsg == WM_LBUTTONDOWN || uMsg == WM_LBUTTONUP ||
-             uMsg == WM_RBUTTONDOWN || uMsg == WM_RBUTTONUP ||
-             uMsg == WM_MOUSEWHEEL || uMsg == WM_MOUSEMOVE)) {
-            return true;
-        }
-        if (io.WantTextInput &&
-            (uMsg == WM_KEYDOWN || uMsg == WM_KEYUP || uMsg == WM_CHAR)) {
-            return true;
-        }
-    }
-    return CallWindowProc(oWndProc, hWnd, uMsg, wParam, lParam);
+static bool LoadProfile(const std::string& name) {
+    char buf[256];
+    GetPrivateProfileStringA(name.c_str(), "Grammar", "", buf, sizeof(buf), g_profilesPath.c_str());
+    if (buf[0] == '\0') return false;
+    g_cfg.grammar = buf;
+    GetPrivateProfileStringA(name.c_str(), "Accent", "", buf, sizeof(buf), g_profilesPath.c_str()); g_cfg.accent = buf;
+    GetPrivateProfileStringA(name.c_str(), "Style", "", buf, sizeof(buf), g_profilesPath.c_str()); g_cfg.style = buf;
+    GetPrivateProfileStringA(name.c_str(), "Traits", "", buf, sizeof(buf), g_profilesPath.c_str()); g_cfg.traits = buf;
+    GetPrivateProfileStringA(name.c_str(), "ActionStyle", "follow", buf, sizeof(buf), g_profilesPath.c_str()); g_cfg.actionStyle = buf;
+    GetPrivateProfileStringA(name.c_str(), "DescriptionStyle", "follow", buf, sizeof(buf), g_profilesPath.c_str()); g_cfg.descStyle = buf;
+    SaveConfig();
+    return true;
 }
 
-// =========================
-// D3D9 HOOKS
-// =========================
-long __stdcall hkReset(LPDIRECT3DDEVICE9 pDevice, D3DPRESENT_PARAMETERS* pPresentationParameters) {
-    if (init) {
-        ImGui_ImplDX9_InvalidateDeviceObjects();
+static void DeleteProfile(const std::string& name) {
+    WritePrivateProfileStringA(name.c_str(), nullptr, nullptr, g_profilesPath.c_str());
+    g_profiles.erase(name);
+}
+
+static std::vector<std::string> ListProfiles() {
+    std::vector<std::string> names;
+    char buf[4096] = {};
+    DWORD len = GetPrivateProfileSectionNamesA(buf, sizeof(buf), g_profilesPath.c_str());
+    for (char* p = buf; *p && (DWORD)(p - buf) < len; p += strlen(p) + 1) {
+        names.emplace_back(p);
     }
-    long result = oReset(pDevice, pPresentationParameters);
-    if (init && result >= 0) {
-        ImGui_ImplDX9_CreateDeviceObjects();
+    return names;
+}
+
+// ============================================================
+// FILTER & ENTITY PROTECTION
+// ============================================================
+static bool IsServerOrSystemMessage(const std::string& text) {
+    static const std::vector<std::string> skipPrefixes = {
+        "[INFO]", "[ERROR]", "[SERVER]", "[CMD]", "[WARN]",
+        "SERVER:", "USAGE:", "AdmCmd:", "((", "* You ", "Info:"
+    };
+    for (const auto& prefix : skipPrefixes) {
+        if (text.rfind(prefix, 0) == 0) return true;
     }
+    return false;
+}
+
+static std::string ProtectEntities(const std::string& input, std::vector<std::string>& saved) {
+    // Lindungi Mask_XXXXXX, ID angka, nomor telepon, dan angka
+    std::regex pattern(R"((Mask_\d+|ID\s*\d+|\$\d[\d,.]*|\b\d{3,}\b))");
+    std::string result;
+    std::sregex_iterator it(input.begin(), input.end(), pattern);
+    std::sregex_iterator end;
+    size_t last = 0;
+    for (; it != end; ++it) {
+        result += input.substr(last, it->position() - last);
+        saved.push_back(it->str());
+        result += "__ENT" + std::to_string(saved.size() - 1) + "__";
+        last = it->position() + it->length();
+    }
+    result += input.substr(last);
     return result;
 }
 
-long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
-    if (!init) {
-        D3DDEVICE_CREATION_PARAMETERS params;
-        pDevice->GetCreationParameters(&params);
-        window = params.hFocusWindow;
+static std::string RestoreEntities(std::string text, const std::vector<std::string>& saved) {
+    for (size_t i = 0; i < saved.size(); ++i) {
+        std::string token = "__ENT" + std::to_string(i) + "__";
+        size_t pos;
+        while ((pos = text.find(token)) != std::string::npos) {
+            text.replace(pos, token.size(), saved[i]);
+        }
+    }
+    return text;
+}
 
+// ============================================================
+// PROMPT BUILDER & WINHTTP REQUEST
+// ============================================================
+static std::string BuildSystemPrompt(const std::string& cmdType) {
+    std::ostringstream ss;
+    ss << "Translate GTA SA-MP roleplay chat accurately while preserving __ENTx__ tokens, player names, vehicles, locations, and numbers. ";
+    ss << "Grammar mode: " << g_cfg.grammar << ". ";
+    if (cmdType == "/me") ss << "Action style: " << g_cfg.actionStyle << ". ";
+    if (cmdType == "/do") ss << "Description style: " << g_cfg.descStyle << ". ";
+    if (!g_cfg.accent.empty()) ss << "Use single accent: " << g_cfg.accent << ". ";
+    if (!g_cfg.style.empty()) ss << "Speaking style: " << g_cfg.style << ". ";
+    if (!g_cfg.traits.empty()) ss << "Character traits: " << g_cfg.traits << ". ";
+    ss << "Return ONLY the translated text.";
+    return ss.str();
+}
+
+static std::string WinHttpPost(const std::wstring& host, const std::wstring& path,
+                               const std::string& body, const std::wstring& headers) {
+    HINTERNET hSession = WinHttpOpen(L"JGRPTranslator/15.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    if (!hSession) return "";
+    HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConnect) { WinHttpCloseHandle(hSession); return ""; }
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", path.c_str(), nullptr,
+                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!hRequest) { WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return ""; }
+
+    BOOL ok = WinHttpSendRequest(hRequest, headers.c_str(), (DWORD)-1,
+                                 (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0);
+    std::string response;
+    if (ok && WinHttpReceiveResponse(hRequest, nullptr)) {
+        DWORD avail = 0;
+        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+            std::string chunk(avail, '\0');
+            DWORD read = 0;
+            WinHttpReadData(hRequest, &chunk[0], avail, &read);
+            chunk.resize(read);
+            response += chunk;
+        }
+    }
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    return response;
+}
+
+// ============================================================
+// SA-MP COMMAND HANDLERS
+// ============================================================
+static void __cdecl CmdNaren(const char*) {
+    g_showMenu = !g_showMenu;
+    if (auto game = samp::RefGame()) {
+        game->SetCursorMode(g_showMenu ? samp::CURSOR_LOCKCAM : samp::CURSOR_NONE, !g_showMenu);
+    }
+}
+
+static void __cdecl CmdGrammar(const char* params) {
+    std::string arg = params ? params : "";
+    if (arg == "off" || arg == "basic" || arg == "rp") {
+        g_cfg.grammar = arg;
+        SaveConfig();
+        AddChat("Grammar diatur ke: " + arg);
+    } else {
+        AddChat("Penggunaan: /ngrammar off | basic | rp");
+    }
+}
+
+static void __cdecl CmdAction(const char* params) {
+    std::string arg = params ? params : "";
+    if (arg == "follow" || arg == "formal" || arg == "casual") {
+        g_cfg.actionStyle = arg;
+        SaveConfig();
+        AddChat("Style /me diatur ke: " + arg);
+    } else {
+        AddChat("Penggunaan: /naction follow | formal | casual");
+    }
+}
+
+static void __cdecl CmdDescription(const char* params) {
+    std::string arg = params ? params : "";
+    if (arg == "follow" || arg == "formal" || arg == "casual") {
+        g_cfg.descStyle = arg;
+        SaveConfig();
+        AddChat("Style /do diatur ke: " + arg);
+    } else {
+        AddChat("Penggunaan: /ndescription follow | formal | casual");
+    }
+}
+
+static void __cdecl CmdUbah(const char* params) {
+    std::string arg = params ? params : "";
+    if (arg == "reset") {
+        g_cfg.accent.clear();
+        SaveConfig();
+        AddChat("Aksen direset.");
+    } else if (!arg.empty()) {
+        g_cfg.accent = arg;
+        SaveConfig();
+        AddChat("Aksen diatur ke: " + arg);
+    } else {
+        AddChat("Penggunaan: /ubah [Aksen] atau /ubah reset");
+    }
+}
+
+static void __cdecl CmdGaya(const char* params) {
+    std::string arg = params ? params : "";
+    g_cfg.style = arg;
+    SaveConfig();
+    AddChat("Gaya bicara diatur ke: " + (arg.empty() ? "(kosong)" : arg));
+}
+
+static void __cdecl CmdSifat(const char* params) {
+    std::string arg = params ? params : "";
+    g_cfg.traits = arg;
+    SaveConfig();
+    AddChat("Sifat karakter diatur ke: " + (arg.empty() ? "(kosong)" : arg));
+}
+
+static void __cdecl CmdPreset(const char* params) {
+    std::string arg = params ? params : "";
+    if (arg == "gangster") {
+        g_cfg.accent = "American";
+        g_cfg.style = "Casual Street Gangster";
+        g_cfg.traits = "Santai, blak-blakan, slang jalanan";
+        g_cfg.actionStyle = "casual";
+        g_cfg.descStyle = "casual";
+    } else if (arg == "police") {
+        g_cfg.accent = "American";
+        g_cfg.style = "Formal Law Enforcement";
+        g_cfg.traits = "Tegas, profesional, singkat";
+        g_cfg.actionStyle = "formal";
+        g_cfg.descStyle = "formal";
+    } else if (arg == "biker") {
+        g_cfg.accent = "American";
+        g_cfg.style = "Rough Biker Club";
+        g_cfg.traits = "Tenang, keras, loyal";
+        g_cfg.actionStyle = "casual";
+        g_cfg.descStyle = "follow";
+    } else {
+        AddChat("Penggunaan: /npreset gangster | police | biker");
+        return;
+    }
+    SaveConfig();
+    AddChat("Preset aktif: " + arg);
+}
+
+static void __cdecl CmdProfil(const char* params) {
+    std::istringstream iss(params ? params : "");
+    std::string sub, name;
+    iss >> sub >> name;
+    if (sub == "save" && !name.empty()) {
+        SaveProfile(name);
+        AddChat("Profil disimpan: " + name);
+    } else if (sub == "load" && !name.empty()) {
+        if (LoadProfile(name)) AddChat("Profil dimuat: " + name);
+        else AddChat("Profil tidak ditemukan: " + name);
+    } else if (sub == "delete" && !name.empty()) {
+        DeleteProfile(name);
+        AddChat("Profil dihapus: " + name);
+    } else if (sub == "list") {
+        auto list = ListProfiles();
+        if (list.empty()) {
+            AddChat("Belum ada profil tersimpan.");
+        } else {
+            std::string joined;
+            for (size_t i = 0; i < list.size(); ++i) {
+                if (i) joined += ", ";
+                joined += list[i];
+            }
+            AddChat("Profil: " + joined);
+        }
+    } else {
+        AddChat("Penggunaan: /nprofil save|load|delete|list [NAMA]");
+    }
+}
+
+// ============================================================
+// IMGUI D3D9 HOOK (/naren)
+// ============================================================
+typedef HRESULT(__stdcall* EndSceneFn)(LPDIRECT3DDEVICE9);
+static EndSceneFn oEndScene = nullptr;
+
+static HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
+    if (!g_imguiInit) {
+        D3DDEVICE_CREATION_PARAMETERS cp{};
+        pDevice->GetCreationParameters(&cp);
         ImGui::CreateContext();
-        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-        ImGui_ImplWin32_Init(window);
+        ImGui_ImplWin32_Init(cp.hFocusWindow);
         ImGui_ImplDX9_Init(pDevice);
-        oWndProc = (WNDPROC)SetWindowLongPtr(window, GWL_WNDPROC, (LONG_PTR)WndProc);
-
-        init = true;
+        strcpy_s(g_accentInput, g_cfg.accent.c_str());
+        strcpy_s(g_styleInput, g_cfg.style.c_str());
+        strcpy_s(g_traitsInput, g_cfg.traits.c_str());
+        g_imguiInit = true;
     }
 
-    ImGuiIO& io = ImGui::GetIO();
-    io.MouseDrawCursor = false;
-
-    auto game = sampapi::v03dl::RefGame();
-    if (showGUI) {
-        if (game && game->m_nCursorMode != 2) {
-            game->SetCursorMode(2, 0);
-        }
-        if (!io.WantTextInput) {
-            *(BYTE*)0xB73458 = 0; // Buka kunci kontrol agar WASD tetap jalan
-        }
-    } else if (lastShowGUI && !showGUI) {
-        if (game) {
-            game->SetCursorMode(0, 1);
-        }
-    }
-    lastShowGUI = showGUI;
-
-    if (showGUI) {
+    if (g_showMenu) {
         ImGui_ImplDX9_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        ApplyStyle();
+        ImGui::SetNextWindowSize(ImVec2(430, 390), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("JGRP Translator V15.00 (/naren)", &g_showMenu)) {
+            ImGui::Checkbox("Aktifkan Translator", &g_cfg.enabled);
 
-        ImGui::SetNextWindowSize(ImVec2(620, 620), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowPos(ImVec2(350, 120), ImGuiCond_FirstUseEver);
+            const char* providers[] = { "gemini", "groq", "openai", "cloudflare", "mistral" };
+            static int curProv = 0;
+            if (ImGui::Combo("Provider", &curProv, providers, 5)) g_cfg.provider = providers[curProv];
 
-        ImGui::Begin("Vanthesmitch Rp Meka", &showGUI);
+            const char* modes[] = { "outgoing", "incoming", "both" };
+            static int curMode = 2;
+            if (ImGui::Combo("Mode", &curMode, modes, 3)) g_cfg.mode = modes[curMode];
 
-        // Tab Buttons
-        if (ImGui::Button("[Petunjuk]", ImVec2(80, 30))) currentTab = 0;
-        ImGui::SameLine();
-        if (ImGui::Button("[Meka]", ImVec2(65, 30))) currentTab = 1;
-        ImGui::SameLine();
-        if (ImGui::Button("[Income]", ImVec2(70, 30))) currentTab = 2;
-        ImGui::SameLine();
-        if (ImGui::Button("[Component]", ImVec2(90, 30))) currentTab = 7;
-        ImGui::SameLine();
-        if (ImGui::Button("[Calc]", ImVec2(60, 30))) currentTab = 3;
-        ImGui::SameLine();
-        if (ImGui::Button("[Price]", ImVec2(65, 30))) currentTab = 4;
-        ImGui::SameLine();
-        if (ImGui::Button("[RGB]", ImVec2(55, 30))) currentTab = 5;
-        ImGui::SameLine();
-        if (ImGui::Button("[Credit]", ImVec2(65, 30))) currentTab = 6;
-
-        ImGui::Separator();
-        ImGui::Spacing();
-
-        ImVec4 accent = rgb(uiColorR, uiColorG, uiColorB);
-
-        // =========================
-        // TAB 0: PETUNJUK
-        // =========================
-        if (currentTab == 0) {
-            ImGui::BeginChild("##petunjuk", ImVec2(0, 500), true);
-            ImGui::TextColored(accent, "PETUNJUK PENGGUNAAN");
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            ImGui::Text("• [F2] Salam Selamat Datang (Midnight Street Garage)");
-            ImGui::Text("• [F3] Ucapan Terima Kasih");
-            ImGui::Spacing();
-
-            ImGui::Text("• [Meka]");
-            ImGui::Text("Roleplay mekanik dan modifikasi kendaraan.");
-            ImGui::Spacing();
-
-            ImGui::Text("• [Income]");
-            ImGui::Text("Menghitung total penghasilan mekanik.");
-            ImGui::Spacing();
-
-            ImGui::Text("• [Component]");
-            ImGui::Text("Menghitung total component yang dipakai.");
-            ImGui::Text("Tersimpan otomatis.");
-            ImGui::Spacing();
-
-            ImGui::Text("• [Calc]");
-            ImGui::Text("Kalkulator + Bill otomatis.");
-            ImGui::Spacing();
-
-            ImGui::Text("• [Price]");
-            ImGui::Text("Daftar harga modifikasi.");
-            ImGui::Spacing();
-
-            ImGui::Text("• [RGB]");
-            ImGui::Text("Mengubah warna GUI dan tombol.");
-            ImGui::Spacing();
-
-            ImGui::Text("• [Credit]");
-            ImGui::Text("Informasi pembuat script.");
-            ImGui::Spacing();
-
-            ImGui::TextColored(accent, "Gunakan /lmeka untuk membuka GUI.");
-            ImGui::EndChild();
-        }
-
-        // =========================
-        // TAB 1: MEKA
-        // =========================
-        if (currentTab == 1) {
-            if (ImGui::Button("Salam Datang [F2]", ImVec2(250, 32))) SendWelcomeMSG();
-            ImGui::SameLine();
-            if (ImGui::Button("Terima Kasih [F3]", ImVec2(250, 32))) SendThanksMSG();
+            const char* grammars[] = { "off", "basic", "rp" };
+            static int curGram = 2;
+            if (ImGui::Combo("Grammar", &curGram, grammars, 3)) g_cfg.grammar = grammars[curGram];
 
             ImGui::Separator();
+            ImGui::InputText("Aksen", g_accentInput, sizeof(g_accentInput));
+            ImGui::InputText("Gaya Bicara", g_styleInput, sizeof(g_styleInput));
+            ImGui::InputText("Sifat", g_traitsInput, sizeof(g_traitsInput));
+            ImGui::InputText("API Key (DPAPI)", g_apiKeyInput, sizeof(g_apiKeyInput), ImGuiInputTextFlags_Password);
 
-            if (ImGui::Button("Service", ImVec2(250, 32))) SendCommand("/service");
-            ImGui::SameLine();
-            if (ImGui::Button("Hood", ImVec2(250, 32))) SendCommand("/hood");
-
-            if (ImGui::Button("Periksa", ImVec2(170, 32))) {
-                SendCommand("/me memeriksa kondisi kendaraan di depan dengan bantuan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Do proses", ImVec2(170, 32))) {
-                if (!isProcessingDo) {
-                    isProcessingDo = true;
-                    std::thread([]() {
-                        SendCommand("/do Proses");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-                        SendCommand("/do 1>>>5");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-                        SendCommand("/do 2>>>5");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-                        SendCommand("/do 3>>>5");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-                        SendCommand("/do 4>>>5");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-                        SendCommand("/do 5>>>5");
-                        isProcessingDo = false;
-                    }).detach();
-                }
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Do selesai", ImVec2(170, 32))) {
-                SendCommand("/do Pengerjaan Selesai dengan sukses");
-            }
-
-            ImGui::Separator();
-
-            if (ImGui::Button("Engine", ImVec2(170, 32))) {
-                SendCommand("/me memperbaiki engine kendaraan di depan dengan bantuan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Body", ImVec2(170, 32))) {
-                SendCommand("/me memperbaiki body kendaraan di depan dengan bantuan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Tires", ImVec2(170, 32))) {
-                SendCommand("/me memperbaiki tires kendaraan di depan dengan bantuan alat mekanik dan kedua tangan");
-            }
-
-            ImGui::Separator();
-
-            if (ImGui::Button("Spray", ImVec2(125, 32))) {
-                SendCommand("/me mengganti warna kendaraan dengan warna yang baru menggunakan spray mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Paint Job", ImVec2(125, 32))) {
-                SendCommand("/me memasang stiker pada kendaraan di depan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Velg", ImVec2(125, 32))) {
-                SendCommand("/me memasang velg baru pada kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Spoiler", ImVec2(125, 32))) {
-                SendCommand("/me memasang spoiler pada kendaraan di depan menggunakan alat mekanik dan kedua tangan");
-            }
-
-            if (ImGui::Button("Vents", ImVec2(125, 32))) {
-                SendCommand("/me memasang vents pada kendaraan di depan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Lights", ImVec2(125, 32))) {
-                SendCommand("/me memasang lampu kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Exhaust", ImVec2(125, 32))) {
-                SendCommand("/me memasang exhaust pada kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Roof", ImVec2(125, 32))) {
-                SendCommand("/me memasang roof kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-
-            if (ImGui::Button("Bumper Depan", ImVec2(250, 32))) {
-                SendCommand("/me memasang bumper depan pada kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Bumper Belakang", ImVec2(250, 32))) {
-                SendCommand("/me memasang bumper belakang pada kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-
-            if (ImGui::Button("Side Skirts", ImVec2(170, 32))) {
-                SendCommand("/me memasang side skirts pada kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Bullbars", ImVec2(170, 32))) {
-                SendCommand("/me memasang bullbars pada kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Stereo", ImVec2(170, 32))) {
-                SendCommand("/me memasang stereo kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-
-            if (ImGui::Button("Neon", ImVec2(170, 32))) {
-                SendCommand("/me memasang neon pada kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Hydraulics", ImVec2(170, 32))) {
-                SendCommand("/me memasang hydraulics pada kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Nitro", ImVec2(170, 32))) {
-                SendCommand("/me memasang nitro pada kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-
-            ImGui::Separator();
-
-            if (ImGui::Button("Upgrade Body", ImVec2(170, 32))) {
-                SendCommand("/me melakukan upgrade body kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Upgrade Bensin", ImVec2(170, 32))) {
-                SendCommand("/me melakukan upgrade bensin kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Upgrade Engine", ImVec2(170, 32))) {
-                SendCommand("/me melakukan upgrade engine kendaraan menggunakan alat mekanik dan kedua tangan");
-            }
-
-            if (ImGui::Button("Reset Modif", ImVec2(522, 32))) {
-                SendCommand("/me mereset seluruh modifikasi kendaraan menggunakan alat mekanik dan kedua tangan");
+            if (ImGui::Button("Simpan Pengaturan")) {
+                g_cfg.accent = g_accentInput;
+                g_cfg.style = g_styleInput;
+                g_cfg.traits = g_traitsInput;
+                if (g_apiKeyInput[0] != '\0') g_cfg.apiKey = g_apiKeyInput;
+                SaveConfig();
+                AddChat("Pengaturan disimpan ke JGRPTranslator.ini");
             }
         }
-
-        // =========================
-        // TAB 2: INCOME
-        // =========================
-        if (currentTab == 2) {
-            ImGui::Text("Penghasilan Mekanik");
-            ImGui::InputText("##income", penghasilanInput, sizeof(penghasilanInput));
-
-            if (ImGui::Button("Add", ImVec2(250, 35))) {
-                try {
-                    long long angka = std::stoll(penghasilanInput);
-                    totalPenghasilan += angka;
-                    SaveData();
-                } catch (...) {}
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Remove", ImVec2(250, 35))) {
-                try {
-                    long long angka = std::stoll(penghasilanInput);
-                    totalPenghasilan -= angka;
-                    if (totalPenghasilan < 0) totalPenghasilan = 0;
-                    SaveData();
-                } catch (...) {}
-            }
-
-            ImGui::Separator();
-            ImGui::TextColored(accent, "Total Penghasilan: $%lld", totalPenghasilan);
-        }
-
-        // =========================
-        // TAB 7: COMPONENT
-        // =========================
-        if (currentTab == 7) {
-            ImGui::Text("Penghitung Component");
-            ImGui::InputText("##component", componentInput, sizeof(componentInput));
-
-            if (ImGui::Button("Add Component", ImVec2(250, 35))) {
-                try {
-                    long long angka = std::stoll(componentInput);
-                    totalComponent += angka;
-                    SaveData();
-                } catch (...) {}
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Remove Component", ImVec2(250, 35))) {
-                try {
-                    long long angka = std::stoll(componentInput);
-                    totalComponent -= angka;
-                    if (totalComponent < 0) totalComponent = 0;
-                    SaveData();
-                } catch (...) {}
-            }
-
-            ImGui::Separator();
-            ImGui::TextColored(accent, "Total Component: %lld", totalComponent);
-        }
-
-        // =========================
-        // TAB 3: CALC
-        // =========================
-        if (currentTab == 3) {
-            ImGui::Text("Kalkulator");
-            ImGui::InputText("##calc", kalkulatorInput, sizeof(kalkulatorInput));
-
-            if (ImGui::Button("Reset", ImVec2(170, 35))) {
-                kalkulatorInput[0] = '\0';
-                kalkulatorHasil.clear();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Hitung", ImVec2(170, 35))) {
-                try {
-                    ExprParser parser;
-                    double res = parser.eval(kalkulatorInput);
-                    kalkulatorHasil = FormatNumber(res);
-                } catch (...) {
-                    kalkulatorHasil = "Error";
-                }
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Bill", ImVec2(170, 35))) {
-                if (!kalkulatorHasil.empty() && kalkulatorHasil != "Error") {
-                    std::string pesan = "Baik sir/mam, total biaya kendaraan anda menjadi $" + kalkulatorHasil + ".";
-                    SendCommand(pesan);
-                }
-            }
-
-            ImGui::Separator();
-            ImGui::Text("Hasil: %s", kalkulatorHasil.c_str());
-        }
-
-        // =========================
-        // TAB 4: PRICE
-        // =========================
-        if (currentTab == 4) {
-            ImGui::BeginChild("##pricechild", ImVec2(0, 500), true);
-
-            ImGui::TextColored(accent, "LIST PRICE MODIFIKASI");
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            ImGui::Text("- Spray : $500.00");
-            ImGui::Text("- Paintjob : $515.00");
-            ImGui::Text("- Velg : $300.00");
-            ImGui::Text("- Spoiler : $300.00");
-            ImGui::Text("- Hood : $340.00");
-            ImGui::Text("- Vents : $335.00");
-            ImGui::Text("- Lights : $290.00");
-            ImGui::Text("- Exhaust : $250.00");
-            ImGui::Text("- Bumper Depan : $350.00");
-            ImGui::Text("- Bumper Belakang : $350.00");
-            ImGui::Text("- Roof : $350.00");
-            ImGui::Text("- Side Skirts : $300.00");
-            ImGui::Text("- Bullbars : $245.00");
-            ImGui::Text("- Stereo : $300.00");
-            ImGui::Text("- Hydraulics : $500.00");
-            ImGui::Text("- Nitro 1 : $425.00");
-            ImGui::Text("- Nitro 2 : $470.00");
-            ImGui::Text("- Nitro 3 : $520.00");
-            ImGui::Text("- Neon : $520.00");
-
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            ImGui::TextColored(accent, "LIST PRICE UPGRADE");
-            ImGui::Separator();
-
-            ImGui::Text("- Upgrade Body : $6,000.00");
-            ImGui::Text("- Upgrade Bensin : $6,000.00");
-            ImGui::Text("- Upgrade Engine : $6,000.00");
-            ImGui::Text("- Reset Modif : $2,700.00");
-
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            ImGui::TextColored(accent, "RUMUS REPAIR");
-            ImGui::Separator();
-
-            ImGui::Text("Component Dipakai x Harga Component x 3");
-            ImGui::Text("= Total Harga Repair");
-            ImGui::Spacing();
-            ImGui::Text("Contoh:");
-            ImGui::Text("70 x $3 x 3 = $630");
-
-            ImGui::EndChild();
-        }
-
-        // =========================
-        // TAB 5: RGB
-        // =========================
-        if (currentTab == 5) {
-            ImGui::Text("Red");
-            if (ImGui::SliderInt("##r", &uiColorR, 0, 255)) SaveData();
-
-            ImGui::Text("Green");
-            if (ImGui::SliderInt("##g", &uiColorG, 0, 255)) SaveData();
-
-            ImGui::Text("Blue");
-            if (ImGui::SliderInt("##b", &uiColorB, 0, 255)) SaveData();
-
-            ImGui::Separator();
-            ImGui::TextColored(accent, "Preview RGB Color");
-        }
-
-        // =========================
-        // TAB 6: CREDIT
-        // =========================
-        if (currentTab == 6) {
-            ImGui::Spacing();
-            ImGui::Spacing();
-
-            ImGui::TextColored(accent, "Vanthesmitch Rp Meka");
-            ImGui::Separator();
-
-            ImGui::Text("Created By:");
-            ImGui::Text("Vanthesmitch");
-            ImGui::Text("&");
-            ImGui::Text("Lia");
-
-            ImGui::Spacing();
-            ImGui::Text("• GUI Mechanic Roleplay");
-            ImGui::Text("• Save Income System");
-            ImGui::Text("• Save Component System");
-            ImGui::Text("• RGB Theme");
-            ImGui::Text("• Calculator + Bill");
-            ImGui::Text("• Hotkey F2 (Welcome) & F3 (Thanks)");
-            ImGui::Text("• ASI Plugin (SA-MP 0.3DL R1)");
-
-            ImGui::Spacing();
-            ImGui::TextColored(accent, "Thank you for using this script.");
-        }
-
         ImGui::End();
+
         ImGui::EndFrame();
         ImGui::Render();
         ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
@@ -817,55 +472,36 @@ long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
     return oEndScene(pDevice);
 }
 
-void HookD3D9Device() {
-    LPDIRECT3DDEVICE9 pDevice = nullptr;
-    while (!pDevice) {
-        pDevice = *reinterpret_cast<LPDIRECT3DDEVICE9*>(0xC97C28);
-        Sleep(100);
+// ============================================================
+// INIT THREAD
+// ============================================================
+static DWORD WINAPI MainThread(LPVOID) {
+    LoadConfig();
+    while (!samp::RefInputBox() || !samp::RefChat()) Sleep(250);
+
+    auto input = samp::RefInputBox();
+    input->AddCommand("naren", CmdNaren);
+    input->AddCommand("ngrammar", CmdGrammar);
+    input->AddCommand("naction", CmdAction);
+    input->AddCommand("ndescription", CmdDescription);
+    input->AddCommand("ubah", CmdUbah);
+    input->AddCommand("ngaya", CmdGaya);
+    input->AddCommand("nsifat", CmdSifat);
+    input->AddCommand("npreset", CmdPreset);
+    input->AddCommand("nprofil", CmdProfil);
+
+    if (kiero::init(kiero::RenderType::D3D9) == kiero::Status::Success) {
+        kiero::bind(42, (void**)&oEndScene, hkEndScene);
     }
 
-    pVTable = *reinterpret_cast<void***>(pDevice);
-    DWORD oldProtect;
-
-    VirtualProtect(&pVTable[16], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect);
-    oReset = reinterpret_cast<Reset_t>(pVTable[16]);
-    pVTable[16] = reinterpret_cast<void*>(hkReset);
-    VirtualProtect(&pVTable[16], sizeof(void*), oldProtect, &oldProtect);
-
-    VirtualProtect(&pVTable[42], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect);
-    oEndScene = reinterpret_cast<EndScene_t>(pVTable[42]);
-    pVTable[42] = reinterpret_cast<void*>(hkEndScene);
-    VirtualProtect(&pVTable[42], sizeof(void*), oldProtect, &oldProtect);
-}
-
-DWORD WINAPI MainThread(LPVOID lpReserved) {
-    while (sampapi::v03dl::RefInputBox() == nullptr || sampapi::v03dl::RefChat() == nullptr) {
-        Sleep(100);
-    }
-
-    LoadData();
-    sampapi::v03dl::RefInputBox()->AddCommand("lmeka", CmdLmeka);
-    AddChatMsg("[Vanthesmitch Rp Meka] Loaded! Use /lmeka | F2 Welcome | F3 Thanks", 0xFFFFD700);
-
-    HookD3D9Device();
+    AddChat("JGRPTranslator V15.00 siap. Ketik /naren untuk membuka menu.");
     return 0;
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
-    if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
-
-        // Simpan mechanic_save.txt sejajar dengan lokasi file .asi
-        char path[MAX_PATH] = {0};
-        if (GetModuleFileNameA(hModule, path, MAX_PATH)) {
-            std::string fullPath(path);
-            size_t pos = fullPath.find_last_of("\\/");
-            if (pos != std::string::npos) {
-                saveFile = fullPath.substr(0, pos + 1) + "mechanic_save.txt";
-            }
-        }
-
-        CreateThread(nullptr, 0, MainThread, hModule, 0, nullptr);
+        CreateThread(nullptr, 0, MainThread, nullptr, 0, nullptr);
     }
     return TRUE;
 }
