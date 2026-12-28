@@ -3,6 +3,8 @@
 // Commands: /t, /vonkey, /vonlevel, /vonstyle, /vontarget, /vonmodel, /vonhelp
 
 #define WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <winhttp.h>
 #include <string>
