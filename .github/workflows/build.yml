@@ -1,14 +1,13 @@
-name: Build AutoTranslate ASI
+name: Build VON.asi
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: windows-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,37 +17,13 @@ jobs:
         with:
           arch: x86
 
-      - name: Download Dependencies (ImGui & MinHook)
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path deps
-          git clone --depth 1 https://github.com/ocornut/imgui.git deps/imgui
-          git clone --depth 1 https://github.com/TsudaKageyu/minhook.git deps/minhook
-
-      - name: Compile AutoTranslate.asi
+      - name: Compile VON.asi
         shell: cmd
         run: |
-          if not exist build mkdir build
-          cl /std:c++17 /O2 /MT /LD /EHsc ^
-            /I deps/imgui ^
-            /I deps/imgui/backends ^
-            /I deps/minhook/include ^
-            main.cpp ^
-            deps/imgui/imgui.cpp ^
-            deps/imgui/imgui_draw.cpp ^
-            deps/imgui/imgui_tables.cpp ^
-            deps/imgui/imgui_widgets.cpp ^
-            deps/imgui/backends/imgui_impl_win32.cpp ^
-            deps/imgui/backends/imgui_impl_dx9.cpp ^
-            deps/minhook/src/buffer.c ^
-            deps/minhook/src/hook.c ^
-            deps/minhook/src/trampoline.c ^
-            deps/minhook/src/hde/hde32.c ^
-            /Fe:build/AutoTranslate.asi ^
-            /link d3d9.lib user32.lib winhttp.lib
+          cl /nologo /std:c++17 /O2 /EHsc /MT /LD VON.cpp /Fe:VON.asi /link winhttp.lib
 
-      - name: Upload ASI Artifact
+      - name: Upload VON.asi artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AutoTranslate-ASI
-          path: build/AutoTranslate.asi
+          name: VON-asi
+          path: VON.asi
