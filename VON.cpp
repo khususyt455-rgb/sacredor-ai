@@ -359,7 +359,7 @@ static void loadSlang() {
     bool exists = false;
     g_slangDb = readFile("Slang.txt", exists);
     if (g_slangDb.empty()) {
-        msg("Slang.txt tidak ditemukan. Letakkan file Slang.txt di folder script VON.");
+        queueMsg("Slang.txt tidak ditemukan. Letakkan file Slang.txt di folder script VON.");
     }
 }
 
@@ -666,10 +666,14 @@ static DWORD WINAPI MainThread(LPVOID lpParam) {
         Sleep(100);
     }
 
-    writeLog("SA-MP available! Loading config/cache/slang...");
+    writeLog("SA-MP available! Waiting 1500ms for chat/input init...");
+    Sleep(1500);
 
+    writeLog("Loading config...");
     loadConfig();
+    writeLog("Loading cache...");
     loadCache();
+    writeLog("Loading slang...");
     loadSlang();
 
     writeLog("Registering commands...");
@@ -682,7 +686,7 @@ static DWORD WINAPI MainThread(LPVOID lpParam) {
     Samp03DL::RegisterCommand("vonhelp", cmd_vonhelp);
     writeLog("Commands registered!");
 
-    msg("VON Translator ASI aktif. Ketik /vonhelp untuk daftar command.");
+    queueMsg("VON Translator ASI aktif. Ketik /vonhelp untuk daftar command.");
 
     while (true) {
         std::vector<PendingAction> actions;
