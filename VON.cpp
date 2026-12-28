@@ -3,10 +3,10 @@
 // Commands: /t, /vonkey, /vonlevel, /vonstyle, /vontarget, /vonmodel, /vonhelp
 
 #define WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <winhttp.h>
+#include <cstdio>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -112,7 +112,6 @@ static std::string g_slangDb = "";
 static std::string g_baseDir = ".";
 static std::mutex g_mutex;
 
-// Antrean pesan thread-safe untuk ditampilkan / dikirim dari main thread game
 struct PendingAction {
     bool isChatSend; // true = sampSendChat, false = msg()
     std::string text;
@@ -120,6 +119,13 @@ struct PendingAction {
 };
 static std::vector<PendingAction> g_pending;
 static std::mutex g_pendingMutex;
+
+static void writeLog(const std::string& line) {
+    std::ofstream ofs(g_baseDir + "\\VON.log", std::ios::app);
+    if (ofs.is_open()) {
+        ofs << line << "\n";
+    }
+}
 
 static void msg(const std::string& text, DWORD color = 0xFFFFFFFF) {
     Samp03DL::AddChatMessage("{66CCFF}[VON] {FFFFFF}" + text, color);
@@ -407,6 +413,8 @@ static bool httpPostGroq(const std::string& apiKey, const std::string& payload, 
                                      WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) { outErr = "WinHttpOpen failed"; return false; }
 
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x2000; // TLS 1.2 + TLS 1.3
+    WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
     WinHttpSetTimeouts(hSession, 15000, 15000, 45000, 45000);
 
     HINTERNET hConnect = WinHttpConnect(hSession, L"api.groq.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -541,7 +549,6 @@ static void startTranslation(const std::string& rawText) {
             return;
         }
 
-        // Ambil choices[0].message.content
         size_t choicesPos = respBody.find("\"choices\"");
         std::string translated = "";
         if (choicesPos != std::string::npos) {
@@ -636,14 +643,36 @@ static DWORD WINAPI MainThread(LPVOID lpParam) {
     HMODULE hMod = static_cast<HMODULE>(lpParam);
     g_baseDir = getModuleDir(hMod);
 
+    writeLog("=== VON.asi loaded ===");
+
+    int waitCount = 0;
     while (!Samp03DL::IsSampAvailable()) {
+        if (waitCount == 0 || waitCount % 50 == 0) {
+            HMODULE samp = Samp03DL::GetSampBase();
+            char buf[256];
+            if (!samp) {
+                snprintf(buf, sizeof(buf), "Waiting: samp.dll not found");
+            } else {
+                uintptr_t base = reinterpret_cast<uintptr_t>(samp);
+                void* info  = *reinterpret_cast<void**>(base + Samp03DL::SAMP_INFO_OFFSET);
+                void* chat  = *reinterpret_cast<void**>(base + Samp03DL::SAMP_CHAT_INFO_OFFSET);
+                void* input = *reinterpret_cast<void**>(base + Samp03DL::SAMP_INPUT_INFO_OFFSET);
+                snprintf(buf, sizeof(buf), "Waiting: samp=0x%X info=0x%p chat=0x%p input=0x%p",
+                         base, info, chat, input);
+            }
+            writeLog(buf);
+        }
+        waitCount++;
         Sleep(100);
     }
+
+    writeLog("SA-MP available! Loading config/cache/slang...");
 
     loadConfig();
     loadCache();
     loadSlang();
 
+    writeLog("Registering commands...");
     Samp03DL::RegisterCommand("t", cmd_t);
     Samp03DL::RegisterCommand("vonkey", cmd_vonkey);
     Samp03DL::RegisterCommand("vonlevel", cmd_vonlevel);
@@ -651,10 +680,10 @@ static DWORD WINAPI MainThread(LPVOID lpParam) {
     Samp03DL::RegisterCommand("vontarget", cmd_vontarget);
     Samp03DL::RegisterCommand("vonmodel", cmd_vonmodel);
     Samp03DL::RegisterCommand("vonhelp", cmd_vonhelp);
+    writeLog("Commands registered!");
 
     msg("VON Translator ASI aktif. Ketik /vonhelp untuk daftar command.");
 
-    // Loop untuk memproses hasil terjemahan di thread aman
     while (true) {
         std::vector<PendingAction> actions;
         {
