@@ -17,10 +17,10 @@ jobs:
         with:
           arch: x86
 
-      - name: Compile VON.asi
-        shell: cmd
-        run: |
-          cl /nologo /std:c++17 /O2 /EHsc /MT /LD VON.cpp /Fe:VON.asi /link winhttp.lib
+     - name: Compile VON.asi
+  shell: cmd
+  run: |
+    cl /nologo /std:c++17 /O2 /EHsc /MT /LD /DNOMINMAX VON.cpp /Fe:VON.asi /link winhttp.lib
 
       - name: Upload VON.asi artifact
         uses: actions/upload-artifact@v4
