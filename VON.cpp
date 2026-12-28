@@ -38,6 +38,37 @@ namespace Samp03DL {
     using AddClientCommand_t = void(__thiscall*)(void* inputPtr, const char* cmd, CmdProc_t func);
     using SendChat_t = void(__thiscall*)(void* localPlayerPtr, const char* text);
 
+    // Helper SEH terpisah (hanya tipe C agar tidak kena error C2712 di MSVC)
+    static bool SafeCallAddChatMessage(uintptr_t fnAddr, void* chatPtr, DWORD color, const char* text) {
+        auto fn = reinterpret_cast<AddChatMessage_t>(fnAddr);
+        __try {
+            fn(chatPtr, color, text);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool SafeCallAddCommand(uintptr_t fnAddr, void* inputPtr, const char* cmd, CmdProc_t func) {
+        auto fn = reinterpret_cast<AddClientCommand_t>(fnAddr);
+        __try {
+            fn(inputPtr, cmd, func);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool SafeCallSendChat(uintptr_t fnAddr, void* localPlayerPtr, const char* text) {
+        auto fn = reinterpret_cast<SendChat_t>(fnAddr);
+        __try {
+            fn(localPlayerPtr, text);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     static HMODULE GetSampBase() {
         return GetModuleHandleA("samp.dll");
     }
@@ -52,24 +83,22 @@ namespace Samp03DL {
         return (info != nullptr && chat != nullptr && input != nullptr);
     }
 
-    static void AddChatMessage(const std::string& text, DWORD color = 0xFFFFFFFF) {
+    static bool AddChatMessage(const std::string& text, DWORD color = 0xFFFFFFFF) {
         HMODULE samp = GetSampBase();
-        if (!samp) return;
+        if (!samp) return false;
         uintptr_t base = reinterpret_cast<uintptr_t>(samp);
         void* chat = *reinterpret_cast<void**>(base + SAMP_CHAT_INFO_OFFSET);
-        if (!chat) return;
-        auto fn = reinterpret_cast<AddChatMessage_t>(base + FUNC_ADD_CHAT_MESSAGE);
-        fn(chat, color, text.c_str());
+        if (!chat) return false;
+        return SafeCallAddChatMessage(base + FUNC_ADD_CHAT_MESSAGE, chat, color, text.c_str());
     }
 
-    static void RegisterCommand(const char* cmd, CmdProc_t func) {
+    static bool RegisterCommand(const char* cmd, CmdProc_t func) {
         HMODULE samp = GetSampBase();
-        if (!samp) return;
+        if (!samp) return false;
         uintptr_t base = reinterpret_cast<uintptr_t>(samp);
         void* input = *reinterpret_cast<void**>(base + SAMP_INPUT_INFO_OFFSET);
-        if (!input) return;
-        auto fn = reinterpret_cast<AddClientCommand_t>(base + FUNC_ADD_CLIENT_COMMAND);
-        fn(input, cmd, func);
+        if (!input) return false;
+        return SafeCallAddCommand(base + FUNC_ADD_CLIENT_COMMAND, input, cmd, func);
     }
 
     static bool SendChat(const std::string& text) {
@@ -85,9 +114,7 @@ namespace Samp03DL {
         if (!playerPool) return false;
         void* localPlayer = *reinterpret_cast<void**>(playerPool + 0x26);
         if (!localPlayer) return false;
-        auto fn = reinterpret_cast<SendChat_t>(base + FUNC_SEND_CHAT);
-        fn(localPlayer, text.c_str());
-        return true;
+        return SafeCallSendChat(base + FUNC_SEND_CHAT, localPlayer, text.c_str());
     }
 }
 
@@ -128,7 +155,9 @@ static void writeLog(const std::string& line) {
 }
 
 static void msg(const std::string& text, DWORD color = 0xFFFFFFFF) {
-    Samp03DL::AddChatMessage("{66CCFF}[VON] {FFFFFF}" + text, color);
+    if (!Samp03DL::AddChatMessage("{66CCFF}[VON] {FFFFFF}" + text, color)) {
+        writeLog("AddChatMessage exception/failed for: " + text);
+    }
 }
 
 static void queueMsg(const std::string& text, DWORD color = 0xFFFFFFFF) {
@@ -359,6 +388,7 @@ static void loadSlang() {
     bool exists = false;
     g_slangDb = readFile("Slang.txt", exists);
     if (g_slangDb.empty()) {
+        writeLog("Slang.txt tidak ditemukan.");
         queueMsg("Slang.txt tidak ditemukan. Letakkan file Slang.txt di folder script VON.");
     }
 }
@@ -677,16 +707,16 @@ static DWORD WINAPI MainThread(LPVOID lpParam) {
     loadSlang();
 
     writeLog("Registering commands...");
-    Samp03DL::RegisterCommand("t", cmd_t);
-    Samp03DL::RegisterCommand("vonkey", cmd_vonkey);
-    Samp03DL::RegisterCommand("vonlevel", cmd_vonlevel);
-    Samp03DL::RegisterCommand("vonstyle", cmd_vonstyle);
-    Samp03DL::RegisterCommand("vontarget", cmd_vontarget);
-    Samp03DL::RegisterCommand("vonmodel", cmd_vonmodel);
-    Samp03DL::RegisterCommand("vonhelp", cmd_vonhelp);
-    writeLog("Commands registered!");
+    bool okT = Samp03DL::RegisterCommand("t", cmd_t);
+    bool okK = Samp03DL::RegisterCommand("vonkey", cmd_vonkey);
+    bool okL = Samp03DL::RegisterCommand("vonlevel", cmd_vonlevel);
+    bool okS = Samp03DL::RegisterCommand("vonstyle", cmd_vonstyle);
+    bool okG = Samp03DL::RegisterCommand("vontarget", cmd_vontarget);
+    bool okM = Samp03DL::RegisterCommand("vonmodel", cmd_vonmodel);
+    bool okH = Samp03DL::RegisterCommand("vonhelp", cmd_vonhelp);
+    writeLog(std::string("Commands registered! ok=") + (okT && okK && okL && okS && okG && okM && okH ? "ALL" : "PARTIAL_FAIL"));
 
-    queueMsg("VON Translator ASI aktif. Ketik /vonhelp untuk daftar command.");
+    writeLog("VON Translator ASI aktif. Siap dipakai.");
 
     while (true) {
         std::vector<PendingAction> actions;
@@ -699,10 +729,12 @@ static DWORD WINAPI MainThread(LPVOID lpParam) {
         for (const auto& act : actions) {
             if (act.isChatSend) {
                 std::string t = trim(act.text);
+                writeLog("Sending chat: " + t);
                 if (!t.empty() && !Samp03DL::SendChat(t)) {
-                    msg("Tidak bisa mengirim ke chat IC: sampSendChat tidak tersedia.");
+                    writeLog("SendChat exception/failed!");
                 }
             } else {
+                writeLog("Chat msg: " + act.text);
                 msg(act.text, act.color);
             }
         }
