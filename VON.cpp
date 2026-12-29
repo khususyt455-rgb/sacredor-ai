@@ -29,20 +29,20 @@ namespace Samp03DL {
     constexpr uintptr_t SAMP_CHAT_INFO_OFFSET     = 0x2ACA10;
     constexpr uintptr_t SAMP_INPUT_INFO_OFFSET    = 0x2ACA14;
 
-    constexpr uintptr_t FUNC_ADD_CHAT_MESSAGE     = 0x67650;  // CChat::AddMessage(void* this, D3DCOLOR, const char*)
+    // CChat::AddEntry(void* this, int type, const char* text, const char* prefix, D3DCOLOR textColor, D3DCOLOR prefixColor)
+    constexpr uintptr_t FUNC_CHAT_ADD_ENTRY       = 0x67460;
     constexpr uintptr_t FUNC_ADD_CLIENT_COMMAND   = 0x691B0;  // CInput::AddCommand(void* this, const char*, CMDPROC)
     constexpr uintptr_t FUNC_SEND_CHAT            = 0x5820;   // CLocalPlayer::Say(void* this, const char*)
 
     using CmdProc_t = void(__cdecl*)(const char* params);
-    using AddChatMessage_t = void(__thiscall*)(void* chatPtr, DWORD color, const char* text);
+    using AddEntry_t = void(__thiscall*)(void* chatPtr, int type, const char* text, const char* prefix, DWORD textColor, DWORD prefixColor);
     using AddClientCommand_t = void(__thiscall*)(void* inputPtr, const char* cmd, CmdProc_t func);
     using SendChat_t = void(__thiscall*)(void* localPlayerPtr, const char* text);
 
-    // Helper SEH terpisah (hanya tipe C agar tidak kena error C2712 di MSVC)
-    static bool SafeCallAddChatMessage(uintptr_t fnAddr, void* chatPtr, DWORD color, const char* text) {
-        auto fn = reinterpret_cast<AddChatMessage_t>(fnAddr);
+    static bool SafeCallAddEntry(uintptr_t fnAddr, void* chatPtr, int type, const char* text, const char* prefix, DWORD textColor, DWORD prefixColor) {
+        auto fn = reinterpret_cast<AddEntry_t>(fnAddr);
         __try {
-            fn(chatPtr, color, text);
+            fn(chatPtr, type, text, prefix, textColor, prefixColor);
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
@@ -89,7 +89,8 @@ namespace Samp03DL {
         uintptr_t base = reinterpret_cast<uintptr_t>(samp);
         void* chat = *reinterpret_cast<void**>(base + SAMP_CHAT_INFO_OFFSET);
         if (!chat) return false;
-        return SafeCallAddChatMessage(base + FUNC_ADD_CHAT_MESSAGE, chat, color, text.c_str());
+        // type 8 = CHAT_TYPE_DEBUG (pesan lokal/client-side)
+        return SafeCallAddEntry(base + FUNC_CHAT_ADD_ENTRY, chat, 8, text.c_str(), "", color, 0);
     }
 
     static bool RegisterCommand(const char* cmd, CmdProc_t func) {
